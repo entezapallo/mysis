@@ -1,0 +1,10 @@
+# Build
+/target/
+
+# Dependencias locales
+/ark
+
+# Logs y temporales
+*.log
+*.tmp
+.DS_Store

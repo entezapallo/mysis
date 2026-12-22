@@ -1,0 +1,134 @@
+.TH MYSIS 1 "2026-12-22" "mysis 0.2.0" "User Commands"
+.SH NAME
+mysis \- clon TUI de RStudio clásico con kernel Ark
+.SH SYNOPSIS
+.B mysis
+[\fIDIR\fR]
+.br
+.B mysis attach
+[\fIDIR\fR] [\fB\-w\fR \fIWS\fR] [\fB\-f\fR \fIFILE\fR]
+.br
+.B mysis launch
+[\fIDIR\fR] [\fB\-w\fR \fIWS\fR] [\fB\-\-preset\fR \fIP\fR] [\fB\-\-title\fR \fIT\fR]
+[\fB\-\-terminal\fR \fICMD\fR] [\fB\-\-file\fR \fIFILE\fR]
+.br
+.B mysis \-\-window
+[\fIDIR\fR]
+.br
+.B mysis ls
+[\fB\-\-json\fR]
+.br
+.B mysis kill
+[\fIDIR\fR] [\fB\-\-force\fR]
+.br
+.B mysis help
+
+.B mysis \-\-version
+.SH DESCRIPTION
+.B Mysis
+es una interfaz de terminal que imita el RStudio clásico: editor con modo
+pseudo-vim, consola R, environment, files, plots, help, packages, viewer,
+DataViewer, debugger DAP, jobs en background y una terminal embebida.
+El kernel R lo provee
+.B ark
+(protocolo Jupyter/ZMQ).
+.PP
+Cada directorio tiene una sesión: un daemon
+.RB ( mysis " " \-\-server )
+escucha en un socket Unix y guarda el estado (workspaces, layouts, buffers,
+breakpoints). Cada terminal o ventana que ejecuta
+.B mysis
+es un cliente de esa sesión; todos comparten el kernel y los buffers.
+.PP
+Sin argumentos se adjunta a la sesión del directorio actual. Con
+.B \-\-window
+abre su propia ventana gráfica con un emulador de terminal embebido.
+.SH COMMANDS
+.TP
+.B attach [\fIDIR\fR] [\-w \fIWS\fR] [\-f \fIFILE\fR]
+Se conecta (o crea) la sesión de \fIDIR\fR (por defecto el cwd), opcionalmente
+en el workspace \fIWS\fR y abriendo \fIFILE\fR.
+.TP
+.B launch [\fIDIR\fR] [\-\-preset \fIP\fR] [\-\-title \fIT\fR] [\-\-terminal \fICMD\fR]
+Asegura la sesión y abre una ventana nueva del emulador.
+.TP
+.B \-\-window [\fIDIR\fR]
+Abre la TUI en su propia ventana (eframe/egui) con un PTY embebido.
+.TP
+.B ls [\-\-json]
+Lista las sesiones vivas.
+.TP
+.B kill [\fIDIR\fR] [\-\-force]
+Apaga la sesión de \fIDIR\fR. \fB\-\-force\fR la apaga aunque haya clientes.
+.SH TUI KEYS
+Dentro de la TUI:
+.TP
+.B :
+Consola de comandos (:w, :q, :q!, :sp, :vsp, :ws, :mouse on|off ...).
+.TP
+.B Alt+flechas
+Mueve el foco entre paneles.
+.TP
+.B Alt+Supr, luego flecha
+Vista anterior/siguiente (izquierda/derecha) o primera/última (arriba/abajo).
+.TP
+.B Alt+e f o h p v g d j b t H
+Environment, Files, Plots, History, Packages, Viewer, Graveyard, Diagnostics,
+Jobs, Debug, Terminal, Help.
+.TP
+.B F5 / Ctrl+Enter
+Corre la línea o la selección.
+.TP
+.B F6 / Ctrl+Shift+Enter
+Corre el archivo o el chunk.
+.TP
+.B F9
+Breakpoint en la línea del cursor.
+.PP
+La referencia completa está en el directorio
+.B docs/
+del repositorio.
+.SH ENVIRONMENT
+.TP
+.B MYSIS_STATE_DIR
+Raíz del estado de sesiones (por defecto \fI~/.local/mysis\fR).
+.TP
+.B MYSIS_ARK
+Ruta al binario \fBark\fR.
+.TP
+.B MYSIS_RSCRIPT
+Intérprete para jobs (por defecto \fBRscript\fR).
+.TP
+.B MYSIS_WINDOW_LIGATURES
+Con \fB0\fR desactiva las ligaduras de Fira Code en modo ventana.
+.TP
+.B MYSIS_CONFIG
+Ruta alternativa del config.toml.
+.TP
+.B MYSIS_THEME
+Ruta alternativa del theme.toml.
+.SH FILES
+.TP
+.I ~/.local/mysis/run/<hash>.sock
+Socket Unix del daemon de cada sesión.
+.TP
+.I ~/.local/mysis/sessions/<hash>/session.toml
+Layout, breakpoints, cursor y drafts persistidos.
+.TP
+.I ~/.config/mysis/config.toml
+Configuración de usuario (ark, shell, ventana, ratón).
+.TP
+.I ~/.config/mysis/theme.toml
+Tema de colores.
+.SH EXAMPLES
+.nf
+mysis                       # TUI en el directorio actual
+mysis --window ~/proyecto   # en su propia ventana
+mysis ls                    # sesiones vivas
+mysis kill --force          # apagar la sesión actual
+.fi
+.SH SEE ALSO
+.BR R (1),
+.BR ark (1)
+.PP
+Documentación del proyecto: README.md, docs/ y plan.md.

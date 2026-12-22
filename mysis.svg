@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 380" width="240" height="380">
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M 85 150 C 55 152, 35 145, 22 135 L 30 128 C 44 137, 62 142, 85 140 Z" fill="#f47a74" />
+    <path d="M 22 135 C 18 118, 16 102, 15 90 C 23 102, 30 116, 30 128 Z" fill="#dc4632" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    <path d="M 65 245 C 50 225, 45 198, 52 185 C 58 192, 65 215, 70 242 Z" fill="#dc4632" />
+    <path d="M 70 244 C 57 215, 55 186, 63 175 C 70 185, 76 212, 76 242 Z" fill="#dc4632" />
+    <path d="M 76 243 C 68 212, 68 186, 75 182 C 81 192, 84 218, 82 243 Z" fill="#dc4632" />
+  </g>
+
+  
+  <path d="M 82 243 C 96 245, 108 260, 114 275 L 114 315 C 94 315, 74 298, 65 270 C 62 258, 64 248, 72 244 Z" fill="#dc4632" stroke="#000" stroke-width="2" stroke-linejoin="round" />
+
+  
+  <path d="M 105 262 C 135 255, 158 242, 170 250 C 178 278, 168 308, 140 318 C 102 330, 66 306, 64 268 C 63 255, 68 246, 78 243 C 86 245, 92 255, 96 262 Z" fill="#f47a74" stroke="#000" stroke-width="2" stroke-linejoin="round" />
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linecap="round" fill="none">
+    <path d="M 134 268 L 166 268" />
+    <path d="M 136 282 L 168 282" />
+    <path d="M 130 296 L 162 296" />
+    <path d="M 118 309 L 146 309" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    <path d="M 135 292 L 138 345 L 130 345 L 128 292 Z" fill="#f47a74" />
+    <path d="M 138 345 C 122 335, 102 333, 94 338 C 104 345, 122 348, 138 345 Z" fill="#dc4632" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    <path d="M 110 278 L 116 355 L 108 355 L 103 278 Z" fill="#f47a74" />
+    <path d="M 116 355 C 94 348, 72 349, 64 356 C 76 363, 98 364, 116 355 Z" fill="#dc4632" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    
+    <path d="M 98 134 L 74 140 L 79 162 L 102 156 Z" fill="#b2bd70" />
+    
+    <path d="M 98 122 L 142 104 L 154 252 L 104 265 Z" fill="#b2bd70" />
+    
+    <path d="M 122 124 L 144 128 L 148 164 L 124 166 Z" fill="#b2bd70" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    <path d="M 132 165 L 142 164 L 146 232 L 136 232 Z" fill="#f47a74" />
+    <path d="M 136 232 C 154 230, 174 236, 184 246 C 170 254, 148 254, 134 246 Z" fill="#dc4632" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M 98 122 C 88 85, 84 48, 102 30 C 122 15, 148 20, 162 42 L 194 125 L 180 120 L 178 142 L 160 126 L 156 146 L 140 126 L 136 146 L 118 118 Z" fill="#f47a74" />
+    
+    <path d="M 106 78 C 110 83, 115 84, 118 81" fill="none" />
+    <path d="M 108 92 C 114 96, 120 96, 124 92" fill="none" />
+    <path d="M 145 64 L 152 88" fill="none" />
+    <path d="M 150 61 L 158 86" fill="none" />
+    <path d="M 156 59 L 164 83" fill="none" />
+
+    
+    <path d="M 104 42 C 102 32, 106 24, 112 24" fill="none" />
+    <circle cx="114" cy="20" r="14" fill="#000" />
+    <circle cx="110" cy="14" r="3.5" fill="#fff" stroke="none" />
+
+    
+    <path d="M 136 42 C 138 30, 144 22, 150 22" fill="none" />
+    <circle cx="152" cy="18" r="14" fill="#000" />
+    <circle cx="148" cy="12" r="3.5" fill="#fff" stroke="none" />
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    <path d="M 142 104 L 150 101 L 210 282 L 208 283 Z" fill="#dc4632" />
+    <g stroke="#000" stroke-width="1.5">
+      <line x1="146" y1="118" x2="154" y2="115" />
+      <line x1="152" y1="136" x2="160" y2="133" />
+      <line x1="158" y1="154" x2="166" y2="151" />
+      <line x1="164" y1="172" x2="172" y2="169" />
+      <line x1="171" y1="192" x2="178" y2="189" />
+      <line x1="178" y1="212" x2="184" y2="210" />
+      <line x1="185" y1="232" x2="191" y2="230" />
+      <line x1="193" y1="252" x2="198" y2="250" />
+    </g>
+  </g>
+
+  
+  <g stroke="#000" stroke-width="2" stroke-linejoin="round">
+    <path d="M 174 96 L 182 93 L 236 270 L 234 271 Z" fill="#dc4632" />
+    <g stroke="#000" stroke-width="1.5">
+      <line x1="178" y1="110" x2="186" y2="107" />
+      <line x1="184" y1="128" x2="191" y2="125" />
+      <line x1="190" y1="146" x2="197" y2="143" />
+      <line x1="196" y1="164" x2="203" y2="161" />
+      <line x1="202" y1="182" x2="209" y2="179" />
+      <line x1="209" y1="202" x2="215" y2="200" />
+      <line x1="216" y1="222" x2="221" y2="220" />
+      <line x1="223" y1="242" x2="228" y2="240" />
+    </g>
+  </g>
+</svg>
