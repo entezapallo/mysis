@@ -7,11 +7,40 @@ mod term;
 
 pub use term::TerminalHost;
 
-use std::path::PathBuf;
+use std::{
+    os::unix::process::CommandExt,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
 
 use anyhow::{Context, Result};
 
 pub fn run_window(dir: Option<PathBuf>) -> Result<()> {
+    // Por defecto se desprende para no ocupar la terminal donde se lanzó.
+    // `MYSIS_WINDOW_FOREGROUND=1` lo deja en primer plano (debug).
+    let foreground = std::env::var_os("MYSIS_WINDOW_CHILD").is_some()
+        || std::env::var_os("MYSIS_WINDOW_FOREGROUND").is_some();
+    if !foreground {
+        let exe = std::env::current_exe().context("current_exe")?;
+        let mut cmd = Command::new(exe);
+        cmd.arg("--window");
+        if let Some(dir) = &dir {
+            cmd.arg(dir);
+        }
+        cmd.env("MYSIS_WINDOW_CHILD", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+        cmd.spawn().context("abrir la ventana en segundo plano")?;
+        return Ok(());
+    }
+
     // Sin DIR se usa "." (el directorio desde donde se lanzó).
     let dir = dir.unwrap_or_else(|| PathBuf::from("."));
     std::env::set_current_dir(&dir)

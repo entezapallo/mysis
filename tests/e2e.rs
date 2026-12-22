@@ -169,7 +169,7 @@ fn two_clients_share_buffer() {
     let mut a = env.connect();
     let mut b = env.connect();
 
-    // A entra a Interact y escribe una marca única.
+    // A entra a Insert y escribe una marca única.
     write_msg(&mut a, &Request::Input(key(KeyCode::Char('i')))).unwrap();
     write_msg(&mut a, &Request::Input(key(KeyCode::Char('Z')))).unwrap();
 

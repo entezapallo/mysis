@@ -43,6 +43,7 @@ use crate::{
         lsp::{self, CompletionItem, Diagnostic, LspClient, LspEvent},
         paths::SessionPaths,
         plot::PlotStore,
+        commands::CommandsFile,
         session_file::{SavedBreakpoint, SavedCursor, SavedLayout, SavedPane, SavedView, SavedWorkspace, SessionFile},
         theme::Theme,
     },
@@ -151,6 +152,12 @@ enum Dest {
         path: PathBuf,
         started: Instant,
     },
+    /// Re-render de un plot a otra resolución; el PNG queda en `path`.
+    PlotRerender {
+        id: u64,
+        path: PathBuf,
+        started: Instant,
+    },
 }
 
 pub enum Action {
@@ -212,6 +219,28 @@ struct ClientState {
     outbox: Vec<Response>,
     /// Últimas rects de panes en pantalla, para el hit testing del ratón.
     rects: Vec<(PaneId, Rect)>,
+    /// Corre dentro de una ventana del modo `--window`.
+    window: bool,
+    /// Barra de herramientas visible (`:toolbar on|off`).
+    toolbar: bool,
+    /// Hitboxes de la barra de menús: (y, x0, x1, índice de menú).
+    toolbar_hits: Vec<(u16, u16, u16, usize)>,
+    /// Menú desplegable abierto.
+    menu: Option<MenuState>,
+    /// Rect del popup de menú abierto (hit testing).
+    menu_rect: Option<Rect>,
+    /// Hitboxes de pestañas: (pane, x0, x1, índice de vista).
+    tab_hits: Vec<(PaneId, u16, u16, usize)>,
+    /// Hitboxes de elementos clickeables dentro de una vista.
+    view_hits: Vec<(PaneId, u16, u16, ViewAction)>,
+    /// Capacidades declaradas por el cliente (cell_px, imágenes).
+    caps: Caps,
+    /// Bordes de splits del último frame.
+    splits: Vec<SplitHit>,
+    /// Split que se está arrastrando.
+    drag_split: Option<SplitHit>,
+    /// Última posición del ratón (para hover).
+    last_mouse: Option<(u16, u16)>,
 }
 
 #[derive(Default)]
@@ -225,12 +254,111 @@ struct CmdLine {
     suggestion: String,
 }
 
+/// Menús de la barra superior: (etiqueta, entradas (etiqueta, comando `:`)).
+const MENUS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "File",
+        &[
+            ("Nuevo archivo", "enew"),
+            ("Abrir archivo", "e "),
+            ("Guardar", "w"),
+            ("Guardar todo", "wa"),
+            ("Cerrar vista", "q"),
+            ("Salir", "q!"),
+        ],
+    ),
+    (
+        "Edit",
+        &[
+            ("Deshacer", "undo"),
+            ("Rehacer", "redo"),
+            ("Buscar", "find"),
+            ("Pegar", "paste"),
+        ],
+    ),
+    (
+        "Code",
+        &[("Correr línea", "run"), ("Correr archivo", "source")],
+    ),
+    (
+        "View",
+        &[
+            ("Split horizontal", "sp"),
+            ("Split vertical", "vsp"),
+            ("Solo este pane", "only"),
+            ("Environment", "env"),
+            ("History", "history"),
+            ("Console", "console"),
+        ],
+    ),
+    (
+        "Plots",
+        &[("Abrir Plots", "plots"), ("Limpiar", "clearplots")],
+    ),
+    (
+        "Session",
+        &[
+            ("Nuevo workspace", "ws new"),
+            ("Cerrar workspace", "ws close"),
+            ("Reiniciar kernel", "restart"),
+            ("Interrumpir", "interrupt"),
+            ("Detach", "detach"),
+        ],
+    ),
+    (
+        "Debug",
+        &[
+            ("Breakpoint", "bp"),
+            ("Listar breakpoints", "bl"),
+            ("Continuar", "continue"),
+            ("Next", "next"),
+            ("Step in", "stepin"),
+            ("Step out", "stepout"),
+            ("Browser", "browser"),
+        ],
+    ),
+    (
+        "Help",
+        &[
+            ("Atajos", "keys"),
+            ("Ayuda R", "help"),
+            ("Paquetes", "packages"),
+        ],
+    ),
+];
+
+/// Borde de un split del layout, para redimensionar con el ratón.
+#[derive(Clone, Debug)]
+struct SplitHit {
+    /// Camino en el árbol (`false` = first, `true` = second).
+    path: Vec<bool>,
+    dir: SplitDir,
+    area: Rect,
+    ratio: u16,
+}
+
+/// Acción clickeable dentro de una vista.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewAction {
+    PlotPrev,
+    PlotNext,
+}
+
+/// Menú desplegable abierto en la barra.
+#[derive(Clone, Copy, Debug)]
+struct MenuState {
+    index: usize,
+    selected: usize,
+}
+
 /// Comandos de la consola `:` (para sugerencias y `:keys`).
 const COMMANDS: &[&str] = &[
     "w", "wa", "q", "q!", "qa", "qa!", "wq", "e", "sp", "vsp", "only", "restart", "interrupt", "clear", "ws", "ls",
     "env", "files", "plots", "term", "console", "history", "help", "packages", "install", "viewer",
     "graveyard", "diag", "jobs", "debug", "job", "stopjob", "bp", "bl", "continue", "next",
-    "stepin", "stepout", "stop", "browser", "detach", "keys", "mouse",
+    "stepin", "stepout", "stop", "browser", "detach", "keys", "mouse", "add", "del",
+    "aliases", "layout", "toolbar", "session", "name", "enew", "undo", "redo", "find",
+    "run", "source", "paste", "clearplots", "newproject", "plot",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -318,6 +446,13 @@ pub struct Session {
     last_autosave: Instant,
     last_edit: Option<Instant>,
     status: String,
+    /// Nombre de la sesión (`:session name`), persistido.
+    session_name: Option<String>,
+    /// Alias y layouts de usuario (`commands.toml`).
+    commands: CommandsFile,
+    commands_path: PathBuf,
+    /// Profundidad de expansión de alias.
+    cmd_depth: usize,
 }
 
 impl Session {
@@ -380,7 +515,19 @@ impl Session {
             last_autosave: Instant::now(),
             last_edit: None,
             status: String::new(),
+            session_name: None,
+            commands: CommandsFile::load(&CommandsFile::path()),
+            commands_path: CommandsFile::path(),
+            cmd_depth: 0,
         };
+        // `[aliases]` de config.toml solo aporta los que no estén guardados.
+        for (name, value) in &crate::core::config::Config::get().aliases {
+            session
+                .commands
+                .aliases
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
         let restored = SessionFile::load(&session.paths.session_dir)
             .map(|sf| session.restore(sf))
             .unwrap_or(false);
@@ -410,7 +557,7 @@ impl Session {
         width: u16,
         height: u16,
         term: String,
-        _caps: Caps,
+        caps: Caps,
     ) -> (u64, mpsc::Receiver<()>) {
         let id = self.next_client;
         self.next_client += 1;
@@ -434,6 +581,17 @@ impl Session {
                 mouse: false,
                 outbox: Vec::new(),
                 rects: Vec::new(),
+                window: false,
+                caps,
+                toolbar: crate::core::config::Config::get().ui.toolbar,
+                toolbar_hits: Vec::new(),
+                menu: None,
+                menu_rect: None,
+                tab_hits: Vec::new(),
+                view_hits: Vec::new(),
+                splits: Vec::new(),
+                drag_split: None,
+                last_mouse: None,
             },
         );
         (id, rx)
@@ -446,6 +604,12 @@ impl Session {
 
     pub fn client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    pub fn set_window(&mut self, id: u64, enabled: bool) {
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.window = enabled;
+        }
     }
 
     /// Mensajes puntuales para un cliente; el daemon los escribe tras el frame.
@@ -486,6 +650,7 @@ impl Session {
             .count();
         SessionInfo {
             cwd: self.cwd.display().to_string(),
+            name: self.session_name.clone(),
             clients: clients as u32,
             workspaces: self.workspace_infos(),
             kernel: self.kernel_state.label().to_string(),
@@ -598,24 +763,6 @@ impl Session {
         self.select_workspace(id, ws_id);
     }
 
-    /// En modo `--window` un workspace nuevo se abre en su propia ventana.
-    fn open_workspace_window(&mut self, id: u64, ws_id: u32) {
-        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mysis"));
-        let spawned = ProcessCommand::new(exe)
-            .arg("--window")
-            .env("MYSIS_START_WS", ws_id.to_string())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-        match spawned {
-            Ok(_) => self.status = format!("ventana nueva: workspace {ws_id}"),
-            Err(e) => {
-                self.status = format!("no pude abrir la ventana: {e}");
-                self.select_workspace(id, ws_id);
-            }
-        }
-    }
 
     fn cycle_workspace(&mut self, id: u64, delta: i32) {
         let Some(client) = self.clients.get(&id) else {
@@ -692,18 +839,145 @@ impl Session {
         col: u16,
         mods: Mods,
     ) -> Action {
-        let rects = self
+        let Some(client) = self.clients.get(&id) else {
+            return Action::None;
+        };
+        let rects = client.rects.clone();
+        let toolbar_hits = client.toolbar_hits.clone();
+        let tab_hits = client.tab_hits.clone();
+        let view_hits = client.view_hits.clone();
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.last_mouse = Some((row, col));
+        }
+
+        if matches!(action, MouseAction::Down(MouseButton::Left)) {
+            // Menú abierto: click en una entrada o fuera para cerrar.
+            if let Some(menu) = self.clients.get(&id).and_then(|c| c.menu) {
+                let menu_rect = self.clients.get(&id).and_then(|c| c.menu_rect);
+                if let Some(r) = menu_rect {
+                    if r.contains(ratatui::layout::Position::new(col, row)) {
+                        let selected = row.saturating_sub(r.y + 1) as usize;
+                        if let Some(c) = self.clients.get_mut(&id) {
+                            c.menu = Some(MenuState { index: menu.index, selected });
+                        }
+                        return self.activate_menu(id);
+                    }
+                }
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.menu = None;
+                }
+                let on_toolbar = toolbar_hits
+                    .iter()
+                    .any(|(y, x0, x1, _)| *y == row && col >= *x0 && col < *x1);
+                if !on_toolbar {
+                    self.bump();
+                    return Action::None;
+                }
+            }
+            // Click en la barra de herramientas.
+            if let Some((_, _, _, i)) = toolbar_hits
+                .iter()
+                .find(|(y, x0, x1, _)| *y == row && col >= *x0 && col < *x1)
+                .copied()
+            {
+                let current = self.clients.get(&id).and_then(|c| c.menu);
+                let next = match current {
+                    Some(m) if m.index == i => None,
+                    _ => Some(MenuState {
+                        index: i,
+                        selected: 0,
+                    }),
+                };
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.menu = next;
+                }
+                self.bump();
+                return Action::None;
+            }
+        }
+
+        // Arrastrar el borde de un split para redimensionar panes.
+        let splits = self
             .clients
             .get(&id)
-            .map(|c| c.rects.clone())
+            .map(|c| c.splits.clone())
             .unwrap_or_default();
-        let Some((pane_id, _)) = rects
+        // Prioridad: si el borde es también una pestaña, gana la pestaña.
+        let on_tab = tab_hits.iter().any(|(pid, x0, x1, _)| {
+            rects
+                .iter()
+                .any(|(p, r)| p == pid && row == r.y && col >= *x0 && col < *x1)
+        });
+        if matches!(action, MouseAction::Down(MouseButton::Left)) && !on_tab {
+            if let Some(hit) = splits
+                .iter()
+                .find(|h| split_boundary_hit(h, col, row))
+                .cloned()
+            {
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.drag_split = Some(hit);
+                }
+                self.bump();
+                return Action::None;
+            }
+        }
+        if let MouseAction::Drag(MouseButton::Left) = action {
+            if let Some(hit) = self.clients.get(&id).and_then(|c| c.drag_split.clone()) {
+                self.resize_split(id, &hit, col, row);
+                return Action::None;
+            }
+        }
+        if matches!(action, MouseAction::Up(MouseButton::Left)) {
+            if let Some(c) = self.clients.get_mut(&id) {
+                c.drag_split = None;
+            }
+        }
+
+        let Some((pane_id, pane_rect)) = rects
             .iter()
             .find(|(_, r)| r.contains(ratatui::layout::Position::new(col, row)))
             .copied()
         else {
+            // Fuera de paneles (p. ej. hover sobre la barra): redibujar.
+            self.bump();
             return Action::None;
         };
+
+        // Click en un elemento de la vista (p. ej. flechas de Plots).
+        if matches!(action, MouseAction::Down(MouseButton::Left)) {
+            if let Some((_, _, _, view_action)) = view_hits
+                .iter()
+                .find(|(pid, x0, x1, _)| *pid == pane_id && row == pane_rect.y + 1 && col >= *x0 && col < *x1)
+                .copied()
+            {
+                match view_action {
+                    ViewAction::PlotPrev => self.plots.prev(),
+                    ViewAction::PlotNext => self.plots.next(),
+                }
+                self.bump();
+                return Action::None;
+            }
+        }
+
+        // Click en una pestaña del borde superior: cambia la vista del pane.
+        if matches!(action, MouseAction::Down(MouseButton::Left)) && row == pane_rect.y {
+            if let Some((_, _, _, idx)) = tab_hits
+                .iter()
+                .find(|(pid, x0, x1, _)| *pid == pane_id && col >= *x0 && col < *x1)
+                .copied()
+            {
+                if let Some(ws_id) = self.clients.get(&id).map(|c| c.active_ws) {
+                    if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+                        ws.focused = pane_id;
+                        if let Some(pane) = ws.panes.get_mut(&pane_id) {
+                            pane.active = idx;
+                        }
+                    }
+                }
+                self.bump();
+                return Action::None;
+            }
+        }
         if let Some(ws_id) = self.clients.get(&id).map(|c| c.active_ws) {
             if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
                 ws.focused = pane_id;
@@ -769,6 +1043,10 @@ impl Session {
         if client.cmdline.active {
             return self.cmdline_key(id, code, mods);
         }
+        // Menú desplegable abierto: navegación de menú.
+        if self.clients.get(&id).and_then(|c| c.menu).is_some() {
+            return self.menu_key(id, code);
+        }
         // Alt+Supr dejó pendiente la flecha para cambiar de vista.
         if client.tab_pending {
             if let Some(c) = self.clients.get_mut(&id) {
@@ -806,7 +1084,7 @@ impl Session {
         }
         match self.focused_tag(id) {
             Some(ViewTag::Editor) => self.editor_key(id, code, mods, mode),
-            Some(ViewTag::Console) => self.console_key(id, code, mods),
+            Some(ViewTag::Console) => self.console_key(id, code, mods, mode),
             Some(ViewTag::Terminal) => self.terminal_key(id, code, mods, mode),
             Some(ViewTag::Environment) => {
                 self.env_key(id, code);
@@ -976,7 +1254,7 @@ impl Session {
             return Action::None;
         }
         match mode {
-            Mode::Interact => {
+            Mode::Insert => {
                 if code == KeyCode::Esc && !mods.ctrl {
                     self.set_modal(id, |m| { m.escape(); });
                     return Action::None;
@@ -1049,7 +1327,7 @@ impl Session {
                                     self.last_edit = Some(Instant::now());
                                     self.lsp_sync(id, false);
                                 }
-                                self.set_modal(id, |m| m.enter_interact());
+                                self.set_modal(id, |m| m.enter_insert());
                             }
                             _ => {}
                         }
@@ -1091,17 +1369,19 @@ impl Session {
                     }
                 }
                 match code {
-                    KeyCode::Char('i') => self.set_modal(id, |m| m.enter_interact()),
+                    KeyCode::Char('i') | KeyCode::Insert => {
+                        self.set_modal(id, |m| m.enter_insert())
+                    }
                     KeyCode::Char('a') => {
                         self.with_editor(id, |ed| ed.send_key(CKey::Right, CModifiers::NONE));
-                        self.set_modal(id, |m| m.enter_interact());
+                        self.set_modal(id, |m| m.enter_insert());
                     }
                     KeyCode::Char('o') => {
                         self.with_editor(id, |ed| {
                             ed.send_key(CKey::End, CModifiers::NONE);
                             ed.send_key(CKey::Enter, CModifiers::NONE);
                         });
-                        self.set_modal(id, |m| m.enter_interact());
+                        self.set_modal(id, |m| m.enter_insert());
                     }
                     KeyCode::Char('v') => self.set_modal(id, |m| m.enter_visual()),
                     KeyCode::Char('w') => {
@@ -1121,13 +1401,13 @@ impl Session {
                         self.with_editor(id, |ed| {
                             ed.area.move_to_line_end(false);
                         });
-                        self.set_modal(id, |m| m.enter_interact());
+                        self.set_modal(id, |m| m.enter_insert());
                     }
                     KeyCode::Char('I') => {
                         self.with_editor(id, |ed| {
                             ed.area.move_to_line_start(false);
                         });
-                        self.set_modal(id, |m| m.enter_interact());
+                        self.set_modal(id, |m| m.enter_insert());
                     }
                     KeyCode::Char('O') => {
                         self.with_editor(id, |ed| {
@@ -1135,7 +1415,7 @@ impl Session {
                             ed.send_key(CKey::Enter, CModifiers::NONE);
                             ed.send_key(CKey::Up, CModifiers::NONE);
                         });
-                        self.set_modal(id, |m| m.enter_interact());
+                        self.set_modal(id, |m| m.enter_insert());
                     }
                     KeyCode::Char('d') => self.pending_op = Some('d'),
                     KeyCode::Char('y') => self.pending_op = Some('y'),
@@ -1262,7 +1542,7 @@ impl Session {
                             self.last_edit = Some(Instant::now());
                             self.lsp_sync(id, false);
                         }
-                        self.set_modal(id, |m| m.enter_interact());
+                        self.set_modal(id, |m| m.enter_insert());
                     }
                     KeyCode::Char('w') => {
                         self.with_editor(id, |ed| ed.extend_word(true));
@@ -1306,7 +1586,7 @@ impl Session {
                     self.lsp_sync(id, false);
                 }
                 if op == 'c' {
-                    self.set_modal(id, |m| m.enter_interact());
+                    self.set_modal(id, |m| m.enter_insert());
                 }
             }
             'y' => {
@@ -1320,7 +1600,7 @@ impl Session {
         }
     }
 
-    fn console_key(&mut self, id: u64, code: KeyCode, mods: Mods) -> Action {
+    fn console_key(&mut self, id: u64, code: KeyCode, mods: Mods, mode: Mode) -> Action {
         if mods.ctrl && code == KeyCode::Char('c') {
             if matches!(
                 self.kernel_state,
@@ -1336,65 +1616,84 @@ impl Session {
             self.bump();
             return Action::None;
         }
-        match code {
-            KeyCode::Enter => {
-                if self.console.input_request.is_some() {
-                    let value = self.console.take_input();
-                    self.console.input_request = None;
-                    if let Some(k) = &self.kernel {
-                        k.input_reply(value.clone());
-                    }
-                    self.kernel_state = KernelState::Busy;
-                    self.console
-                        .push_line(Line::from(format!("{}{}", self.console.prompt(), value)));
-                } else {
-                    let code_text = self.console.take_input();
-                    if !code_text.trim().is_empty() {
-                        self.console.push_history(code_text.clone());
-                        if let Some(topic) = code_text.trim().strip_prefix('?') {
-                            let topic = topic.trim().to_string();
-                            if !topic.is_empty() {
-                                self.console.echo(&code_text);
-                                self.show_view(id, ViewKind::Help);
-                                self.request_help(Some(topic));
-                                self.bump();
-                                return Action::None;
-                            }
+        // Enter ejecuta en ambos modos (es una consola de R).
+        if code == KeyCode::Enter {
+            if self.console.input_request.is_some() {
+                let value = self.console.take_input();
+                self.console.input_request = None;
+                if let Some(k) = &self.kernel {
+                    k.input_reply(value.clone());
+                }
+                self.kernel_state = KernelState::Busy;
+                self.console
+                    .push_line(Line::from(format!("{}{}", self.console.prompt(), value)));
+            } else {
+                let code_text = self.console.take_input();
+                if !code_text.trim().is_empty() {
+                    self.console.push_history(code_text.clone());
+                    if let Some(topic) = code_text.trim().strip_prefix('?') {
+                        let topic = topic.trim().to_string();
+                        if !topic.is_empty() {
+                            self.console.echo(&code_text);
+                            self.show_view(id, ViewKind::Help);
+                            self.request_help(Some(topic));
+                            self.bump();
+                            return Action::None;
                         }
-                        self.execute(code_text, Dest::Console);
                     }
+                    self.execute(code_text, Dest::Console);
                 }
             }
-            KeyCode::Backspace => self.console.backspace(),
-            KeyCode::Delete => self.console.delete(),
-            KeyCode::Left => self.console.move_left(),
-            KeyCode::Right => self.console.move_right(),
-            KeyCode::Home => self.console.home(),
-            KeyCode::End => self.console.end(),
-            KeyCode::Up => self.console.history_prev(),
-            KeyCode::Down => self.console.history_next(),
-            KeyCode::Esc if self.console.busy => self.interrupt(),
-            KeyCode::Char(c) if !mods.ctrl && !mods.alt => self.console.insert_char(c),
-            KeyCode::Tab => {
-                let width = crate::core::config::Config::get().editor.tab_width.max(1);
-                self.console.insert_str(&" ".repeat(width));
-            }
-            _ => {}
+            self.bump();
+            return Action::None;
         }
-        let _ = id;
+        match mode {
+            Mode::Insert => match code {
+                KeyCode::Esc => {
+                    self.set_modal(id, |m| {
+                        m.escape();
+                    });
+                }
+                KeyCode::Backspace => self.console.backspace(),
+                KeyCode::Delete => self.console.delete(),
+                KeyCode::Left => self.console.move_left(),
+                KeyCode::Right => self.console.move_right(),
+                KeyCode::Home => self.console.home(),
+                KeyCode::End => self.console.end(),
+                KeyCode::Up => self.console.history_prev(),
+                KeyCode::Down => self.console.history_next(),
+                KeyCode::Char(c) if !mods.ctrl && !mods.alt => self.console.insert_char(c),
+                KeyCode::Tab => {
+                    let width = crate::core::config::Config::get().editor.tab_width.max(1);
+                    self.console.insert_str(&" ".repeat(width));
+                }
+                _ => {}
+            },
+            Mode::Normal => match code {
+                KeyCode::Char('i') | KeyCode::Insert => self.set_modal(id, |m| m.enter_insert()),
+                KeyCode::Char('k') | KeyCode::Up => self.console.history_prev(),
+                KeyCode::Char('j') | KeyCode::Down => self.console.history_next(),
+                _ => {}
+            },
+            Mode::Visual => self.set_modal(id, |m| {
+                m.escape();
+            }),
+        }
         self.bump();
         Action::None
     }
 
     fn terminal_key(&mut self, id: u64, code: KeyCode, mods: Mods, mode: Mode) -> Action {
         match mode {
-            Mode::Interact => {
+            Mode::Insert => {
                 let bytes = input_encode::encode_key(code, mods);
                 self.with_terminal(id, |t| t.write(&bytes));
             }
             _ => {
                 match code {
-                    KeyCode::Char('i') => self.set_modal(id, |m| m.enter_interact()),
+                    KeyCode::Char('i') | KeyCode::Insert => {
+                        self.set_modal(id, |m| m.enter_insert())
+                    }
                     KeyCode::Char('j') | KeyCode::Down => {
                         self.with_terminal(id, |t| t.scroll(-1));
                     }
@@ -1592,13 +1891,48 @@ impl Session {
     }
 
     fn help_key(&mut self, code: KeyCode) {
+        // Búsqueda integrada: mientras se escribe, captura el texto.
+        if self.help.searching {
+            match code {
+                KeyCode::Esc => {
+                    self.help.searching = false;
+                    self.help.query.clear();
+                    self.help.scroll = 0;
+                }
+                KeyCode::Enter => self.help.searching = false,
+                KeyCode::Backspace => {
+                    self.help.query.pop();
+                    self.help.scroll = 0;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.help.query.push(c);
+                    self.help.scroll = 0;
+                }
+                _ => {}
+            }
+            self.bump();
+            return;
+        }
         match code {
+            KeyCode::Char('/') => {
+                self.help.searching = true;
+                self.help.query.clear();
+                self.help.scroll = 0;
+            }
+            KeyCode::Esc => {
+                self.help.query.clear();
+                self.help.scroll = 0;
+            }
+            KeyCode::Char('n') => self.help.jump(1),
+            KeyCode::Char('N') => self.help.jump(-1),
             KeyCode::Char('j') | KeyCode::Down => self.help.scroll_by(1),
             KeyCode::Char('k') | KeyCode::Up => self.help.scroll_by(-1),
             KeyCode::PageDown => self.help.scroll_by(20),
             KeyCode::PageUp => self.help.scroll_by(-20),
             KeyCode::Char('g') => self.help.scroll = 0,
-            KeyCode::Char('G') => self.help.scroll = self.help.lines.len().saturating_sub(1),
+            KeyCode::Char('G') => {
+                self.help.scroll = self.help.matches().len().saturating_sub(1);
+            }
             KeyCode::Char('r') => {
                 let topic = self.help.topic.clone();
                 self.request_help(topic);
@@ -1804,11 +2138,10 @@ impl Session {
                     .focused_editor(id)
                     .map(|e| e.search.active)
                     .unwrap_or(false);
-                mode != Mode::Interact && !search && self.completion.is_none()
+                mode != Mode::Insert && !search && self.completion.is_none()
             }
-            // Consola y terminal interactiva son entrada de texto.
-            Some(ViewTag::Console) => false,
-            Some(ViewTag::Terminal) => mode != Mode::Interact,
+            Some(ViewTag::Console) => mode != Mode::Insert,
+            Some(ViewTag::Terminal) => mode != Mode::Insert,
             Some(ViewTag::Packages) => self.packages.input.is_none(),
             Some(_) => true,
             None => false,
@@ -1817,6 +2150,7 @@ impl Session {
 
     fn open_cmdline(&mut self, id: u64) {
         if let Some(c) = self.clients.get_mut(&id) {
+            c.menu = None;
             c.cmdline.active = true;
             c.cmdline.input.clear();
             c.cmdline.cursor = 0;
@@ -1924,6 +2258,31 @@ impl Session {
                 self.save_file(id);
                 self.close_active_view(id);
             }
+            "enew" => self.new_scratch_editor(id),
+            "newproject" => self.new_project(id, arg),
+            "undo" => {
+                self.with_editor(id, |ed| ed.send_key(CKey::Char('z'), CModifiers::CONTROL));
+            }
+            "redo" => {
+                self.with_editor(id, |ed| {
+                    ed.send_key(CKey::Char('Z'), CModifiers::CONTROL | CModifiers::SHIFT)
+                });
+            }
+            "find" => {
+                if self.focused_tag(id) == Some(ViewTag::Editor) {
+                    self.with_editor(id, |ed| ed.search_open());
+                }
+            }
+            "run" => self.run_from_editor(id, false),
+            "source" => self.run_from_editor(id, true),
+            "paste" => {
+                let reg = self.register.clone();
+                if !reg.is_empty() {
+                    self.with_editor(id, |ed| ed.insert_text(&reg));
+                }
+            }
+            "clearplots" => self.plots.clear(),
+            "plot" => self.plot_command(arg),
             "e" => {
                 if arg.is_empty() {
                     self.status = "e: falta la ruta".into();
@@ -2017,6 +2376,45 @@ impl Session {
                 return Action::Detach;
             }
             "keys" => self.show_keys(id),
+            "layout" => self.layout_command(id, arg),
+            "session" | "name" => {
+                let value = if cmd == "name" {
+                    arg.trim().to_string()
+                } else {
+                    let mut it = arg.splitn(2, char::is_whitespace);
+                    let sub = it.next().unwrap_or("");
+                    let rest = it.next().unwrap_or("").trim();
+                    if sub == "name" || sub.is_empty() {
+                        rest.to_string()
+                    } else {
+                        String::new()
+                    }
+                };
+                if !value.is_empty() {
+                    self.session_name = Some(value.clone());
+                    self.status = format!("sesión: {value}");
+                    self.dirty_layout = true;
+                } else if let Some(current) = &self.session_name {
+                    self.status = format!("sesión: {current} (usá :session name <n>)");
+                } else {
+                    self.status = "session: usá :session name <nombre>".into();
+                }
+            }
+            "toolbar" => {
+                let enabled = match arg {
+                    "on" => true,
+                    "off" => false,
+                    _ => {
+                        self.status = "toolbar: on|off".into();
+                        self.bump();
+                        return Action::None;
+                    }
+                };
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.toolbar = enabled;
+                }
+                self.status = format!("toolbar: {}", if enabled { "on" } else { "off" });
+            }
             "mouse" => {
                 let enabled = match arg {
                     "on" => true,
@@ -2037,10 +2435,422 @@ impl Session {
                     "mouse: off".into()
                 };
             }
-            other => self.status = format!("comando desconocido: {other}"),
+            "add" => {
+                let mut it = arg.splitn(2, char::is_whitespace);
+                let name = it.next().unwrap_or("");
+                let value = it.next().unwrap_or("").trim();
+                if name.is_empty() || value.is_empty() {
+                    self.status = "add: usa :add <nombre> <comando...>".into();
+                } else if COMMANDS.contains(&name) {
+                    self.status = format!("add: '{name}' ya es un comando");
+                } else {
+                    self.commands
+                        .aliases
+                        .insert(name.to_string(), value.to_string());
+                    self.save_commands();
+                    self.status = format!("alias :{name} = {value}");
+                }
+            }
+            "del" => {
+                if self.commands.aliases.remove(arg).is_some() {
+                    self.save_commands();
+                    self.status = format!("alias :{arg} borrado");
+                } else {
+                    self.status = format!("del: no existe el alias {arg}");
+                }
+            }
+            "aliases" => {
+                let list: Vec<String> = self
+                    .commands
+                    .aliases
+                    .iter()
+                    .map(|(k, v)| format!(":{k} = {v}"))
+                    .collect();
+                let text = if list.is_empty() {
+                    "sin alias".to_string()
+                } else {
+                    list.join(" · ")
+                };
+                self.console.system(text.clone());
+                self.status = text;
+            }
+            other => {
+                if let Some(action) = self.run_alias(id, other, arg) {
+                    return action;
+                }
+                self.status = format!("comando desconocido: {other}");
+            }
         }
         self.bump();
         Action::None
+    }
+
+    /// Persiste alias/layouts en `commands.toml`.
+    fn save_commands(&mut self) {
+        if let Err(e) = self.commands.save(&self.commands_path) {
+            self.status = format!("commands.toml: {e}");
+        }
+    }
+
+    /// `:plot [next|prev|goto <id>|save <nombre> [id]|list]...` (se encadenan).
+    fn plot_command(&mut self, arg: &str) {
+        let mut it = arg.split_whitespace().peekable();
+        if it.peek().is_none() {
+            self.show_view(self.last_client.unwrap_or(0), ViewKind::Plots);
+        }
+        while let Some(cmd) = it.next() {
+            match cmd {
+                "next" => self.plots.next(),
+                "prev" => self.plots.prev(),
+                "list" => {
+                    let ids: Vec<String> =
+                        self.plots.items.iter().map(|i| i.id.to_string()).collect();
+                    self.status = if ids.is_empty() {
+                        "sin plots".into()
+                    } else {
+                        format!("plots: {}", ids.join(", "))
+                    };
+                }
+                "goto" => match it.next().and_then(|n| n.parse::<u64>().ok()) {
+                    Some(id) if self.plots.goto_id(id) => {
+                        self.status = format!("plot {id}");
+                    }
+                    Some(id) => self.status = format!("plot: no existe {id}"),
+                    None => self.status = "plot goto: falta el id".into(),
+                },
+                "save" => {
+                    let name = it.next().map(str::to_string);
+                    let id = match it.peek().and_then(|n| n.parse::<u64>().ok()) {
+                        Some(id) => {
+                            it.next();
+                            Some(id)
+                        }
+                        None => None,
+                    };
+                    let target = match &name {
+                        Some(name) => self.expand_path(name),
+                        None => {
+                            let id = id.or_else(|| self.plots.active_id()).unwrap_or(0);
+                            self.cwd.join(format!("plot-{id}.png"))
+                        }
+                    };
+                    match self.plots.export_to(id, &target) {
+                        Ok(Some(path)) => self.status = format!("guardado {}", path.display()),
+                        Ok(None) => self.status = "plot: no hay plot para guardar".into(),
+                        Err(e) => self.status = format!("plot save: {e}"),
+                    }
+                }
+                other => self.status = format!("plot: subcomando desconocido {other}"),
+            }
+        }
+        self.bump();
+    }
+
+    /// `:enew`: editor scratch nuevo en el cwd.
+    fn new_scratch_editor(&mut self, id: u64) {
+        let mut n = 1;
+        let path = loop {
+            let p = self.cwd.join(format!("scratch-{n}.R"));
+            if !p.exists() {
+                break p;
+            }
+            n += 1;
+        };
+        self.open_file(id, path.clone());
+        self.status = format!("nuevo: {}", path.display());
+    }
+
+    fn expand_path(&self, p: &str) -> PathBuf {
+        if let Some(rest) = p.strip_prefix("~/") {
+            if let Some(home) = std::env::var_os("HOME") {
+                return PathBuf::from(home).join(rest);
+            }
+        }
+        let path = PathBuf::from(p);
+        if path.is_absolute() {
+            path
+        } else {
+            self.cwd.join(path)
+        }
+    }
+
+    /// `:newproject <ruta> [empty|r-package|quarto|shiny] [--no-git]`.
+    fn new_project(&mut self, id: u64, arg: &str) {
+        let mut path = None;
+        let mut template = "empty";
+        let mut git = true;
+        for word in arg.split_whitespace() {
+            match word {
+                "--no-git" => git = false,
+                "empty" | "r-package" | "quarto" | "shiny" => template = word,
+                other => path = Some(self.expand_path(other)),
+            }
+        }
+        let Some(dir) = path else {
+            self.status =
+                "newproject: usá :newproject <ruta> [empty|r-package|quarto|shiny] [--no-git]"
+                    .into();
+            return;
+        };
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            self.status = format!("newproject: {e}");
+            return;
+        }
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("proyecto")
+            .to_string();
+        let mut errors = Vec::new();
+        for (rel, content) in project_template(&name, template) {
+            let target = dir.join(rel);
+            if target.exists() {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Err(e) = std::fs::write(&target, content) {
+                errors.push(format!("{rel}: {e}"));
+            }
+        }
+        let gitignore = dir.join(".gitignore");
+        if !gitignore.exists() {
+            let _ = std::fs::write(
+                &gitignore,
+                ".Rhistory\n.RData\n.Rproj.user\n*.Rproj.user\n",
+            );
+        }
+        if git {
+            match ProcessCommand::new("git")
+                .arg("init")
+                .current_dir(&dir)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+            {
+                Ok(st) if st.success() => {}
+                Ok(st) => errors.push(format!("git init: {st}")),
+                Err(e) => errors.push(format!("git init: {e}")),
+            }
+        }
+        self.status = if errors.is_empty() {
+            format!("proyecto creado: {}", dir.display())
+        } else {
+            format!("proyecto con errores: {}", errors.join(" · "))
+        };
+        // Abrir el proyecto: ventana nueva en --window, Files si no.
+        if self.clients.get(&id).map(|c| c.window).unwrap_or(false) {
+            if let Some(c) = self.clients.get_mut(&id) {
+                c.outbox.push(Response::OpenWindowAt(dir.display().to_string()));
+            }
+        } else {
+            self.show_view(id, ViewKind::Files(FilesState::new(dir)));
+        }
+    }
+
+    /// `:layout`, `:layout save <n>`, `:layout <n>`, `:layout delete <n>`.
+    fn layout_command(&mut self, id: u64, arg: &str) {
+        let mut it = arg.splitn(2, char::is_whitespace);
+        let sub = it.next().unwrap_or("");
+        let name = it.next().unwrap_or("").trim();
+        match (sub, name) {
+            ("", _) | ("list", _) => {
+                let names: Vec<&str> = self.commands.layouts.keys().map(String::as_str).collect();
+                self.status = if names.is_empty() {
+                    "sin layouts guardados".into()
+                } else {
+                    format!("layouts: {}", names.join(", "))
+                };
+            }
+            ("save", n) if !n.is_empty() => {
+                let Some(ws_id) = self.clients.get(&id).map(|c| c.active_ws) else {
+                    return;
+                };
+                let Some(saved) = self.saved_workspace(ws_id) else {
+                    self.status = "layout: workspace vacío".into();
+                    return;
+                };
+                self.commands.layouts.insert(n.to_string(), saved);
+                self.save_commands();
+                self.status = format!("layout guardado: {n}");
+            }
+            ("delete", n) if !n.is_empty() => {
+                if self.commands.layouts.remove(n).is_some() {
+                    self.save_commands();
+                    self.status = format!("layout borrado: {n}");
+                } else {
+                    self.status = format!("layout: no existe {n}");
+                }
+            }
+            ("save" | "delete", _) => {
+                self.status = format!("layout: usa :layout {sub} <nombre>");
+            }
+            (n, _) => self.apply_layout(id, n),
+        }
+    }
+
+    fn saved_workspace(&self, ws_id: u32) -> Option<SavedWorkspace> {
+        self.to_session_file()
+            .workspaces
+            .into_iter()
+            .find(|w| w.id == ws_id)
+    }
+
+    fn apply_layout(&mut self, id: u64, name: &str) {
+        let Some(saved) = self.commands.layouts.get(name).cloned() else {
+            self.status = format!("layout: no existe {name}");
+            return;
+        };
+        let Some((panes, layout, focused)) = self.build_workspace_views(&saved, &[]) else {
+            self.status = format!("layout {name}: sin vistas válidas");
+            return;
+        };
+        let Some(ws_id) = self.clients.get(&id).map(|c| c.active_ws) else {
+            return;
+        };
+        if let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) {
+            // Las terminales del layout reemplazado se cierran.
+            for pane in ws.panes.values_mut() {
+                for view in &mut pane.views {
+                    if let ViewKind::Terminal(t) = &mut view.kind {
+                        t.kill();
+                    }
+                }
+            }
+            ws.panes = panes;
+            ws.layout = layout;
+            ws.focused = focused;
+        }
+        self.dirty_layout = true;
+        self.status = format!("layout aplicado: {name}");
+    }
+
+    /// Expande `:<name> [arg]` si existe el alias; corta la recursión a 5.
+    fn run_alias(&mut self, id: u64, name: &str, arg: &str) -> Option<Action> {
+        let mut line = self.commands.aliases.get(name)?.clone();
+        if !arg.is_empty() {
+            line.push(' ');
+            line.push_str(arg);
+        }
+        if self.cmd_depth >= 5 {
+            self.status = format!("alias {name}: demasiada recursión");
+            return Some(Action::None);
+        }
+        self.cmd_depth += 1;
+        let action = self.execute_cmdline(id, &line);
+        self.cmd_depth -= 1;
+        Some(action)
+    }
+
+    /// Recalcula el ratio de un split al arrastrar su borde.
+    fn resize_split(&mut self, id: u64, hit: &SplitHit, col: u16, row: u16) {
+        let new_ratio = match hit.dir {
+            SplitDir::Vertical => {
+                (col as u32).saturating_sub(hit.area.x as u32) * 100 / hit.area.width.max(1) as u32
+            }
+            SplitDir::Horizontal => {
+                (row as u32).saturating_sub(hit.area.y as u32) * 100 / hit.area.height.max(1) as u32
+            }
+        }
+        .clamp(10, 90) as u16;
+        let Some(ws_id) = self.clients.get(&id).map(|c| c.active_ws) else {
+            return;
+        };
+        let Some(ws) = self.workspaces.iter_mut().find(|w| w.id == ws_id) else {
+            return;
+        };
+        if let Some(LayoutNode::Split { ratio, .. }) = split_at_mut(&mut ws.layout, &hit.path) {
+            *ratio = new_ratio;
+        }
+        self.dirty_layout = true;
+        self.bump();
+    }
+
+    /// Teclas con un menú desplegable abierto.
+    fn menu_key(&mut self, id: u64, code: KeyCode) -> Action {
+        let Some(mut menu) = self.clients.get(&id).and_then(|c| c.menu) else {
+            return Action::None;
+        };
+        let menus = MENUS.len();
+        let entries = MENUS[menu.index].1.len();
+        match code {
+            KeyCode::Esc => {
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.menu = None;
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                menu.selected = (menu.selected + entries - 1) % entries;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                menu.selected = (menu.selected + 1) % entries;
+            }
+            KeyCode::Left => {
+                menu.index = (menu.index + menus - 1) % menus;
+                menu.selected = 0;
+            }
+            KeyCode::Right => {
+                menu.index = (menu.index + 1) % menus;
+                menu.selected = 0;
+            }
+            KeyCode::Enter => {
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.menu = Some(menu);
+                }
+                return self.activate_menu(id);
+            }
+            KeyCode::Char(c) => {
+                let lc = c.to_ascii_lowercase();
+                if let Some(idx) = MENUS[menu.index]
+                    .1
+                    .iter()
+                    .position(|(label, _)| label.to_lowercase().starts_with(lc))
+                {
+                    menu.selected = idx;
+                }
+            }
+            _ => {}
+        }
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.menu = Some(menu);
+        }
+        self.bump();
+        Action::None
+    }
+
+    fn activate_menu(&mut self, id: u64) -> Action {
+        let Some(menu) = self.clients.get(&id).and_then(|c| c.menu) else {
+            return Action::None;
+        };
+        let cmd = MENUS[menu.index]
+            .1
+            .get(menu.selected)
+            .map(|(_, cmd)| *cmd)
+            .unwrap_or("");
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.menu = None;
+        }
+        self.run_toolbar_cmd(id, cmd)
+    }
+
+    /// Ejecuta el comando de un botón/menú. Si termina en espacio, abre la
+    /// consola `:` con ese texto para completar (p. ej. `:e ` o `:newproject `).
+    fn run_toolbar_cmd(&mut self, id: u64, cmd: &str) -> Action {
+        if cmd.ends_with(' ') {
+            self.open_cmdline(id);
+            if let Some(c) = self.clients.get_mut(&id) {
+                c.cmdline.input = cmd.to_string();
+                c.cmdline.cursor = c.cmdline.input.len();
+                c.cmdline.suggestion = cmdline_suggestion(&c.cmdline.input);
+                c.menu = None;
+            }
+            self.bump();
+            return Action::None;
+        }
+        let action = self.execute_cmdline(id, cmd);
+        self.bump();
+        action
     }
 
     fn ws_command(&mut self, id: u64, arg: &str) {
@@ -2049,9 +2859,14 @@ impl Session {
             "next" => self.cycle_workspace(id, 1),
             "prev" => self.cycle_workspace(id, -1),
             "new" => {
-                if std::env::var_os("MYSIS_WINDOW").is_some() {
+                let window = self.clients.get(&id).map(|c| c.window).unwrap_or(false);
+                if window {
+                    // En modo ventana: el workspace nuevo va a su propia ventana.
                     let ws_id = self.create_workspace();
-                    self.open_workspace_window(id, ws_id);
+                    if let Some(c) = self.clients.get_mut(&id) {
+                        c.outbox.push(Response::OpenWindow(ws_id));
+                    }
+                    self.status = format!("ventana nueva: workspace {ws_id}");
                 } else {
                     self.new_workspace(id);
                 }
@@ -2176,7 +2991,7 @@ impl Session {
         // Al salir de una Terminal interactiva con Alt+flechas, el modo vuelve
         // a Normal para que `:` y las vistas funcionen en el nuevo pane.
         let leave_terminal = self.focused_tag(id) == Some(ViewTag::Terminal)
-            && self.mode(id) == Mode::Interact;
+            && self.mode(id) == Mode::Insert;
         match code {
             KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down => {
                 let dir = match code {
@@ -2195,7 +3010,7 @@ impl Session {
             KeyCode::Char(c) => {
                 // En la terminal interactiva Alt+letra es de readline.
                 if self.focused_tag(id) == Some(ViewTag::Terminal)
-                    && self.mode(id) == Mode::Interact
+                    && self.mode(id) == Mode::Insert
                 {
                     return false;
                 }
@@ -2687,7 +3502,7 @@ impl Session {
             Dest::Console => (true, true),
             // Sin stdin: si R pregunta algo, falla en vez de colgarse.
             Dest::Install { .. } => (true, false),
-            Dest::Query { .. } => (false, false),
+            Dest::Query { .. } | Dest::PlotRerender { .. } => (false, false),
         };
         self.pending.insert(id.clone(), dest);
         if !kernel.execute(id.clone(), code, false, store_history, allow_stdin) {
@@ -2855,6 +3670,48 @@ impl Session {
         let (ok, msg) = packages_view::install_outcome(marker.trim(), complete);
         self.packages.finish_install(ok, msg);
         self.request_packages();
+        self.bump();
+    }
+
+    /// Pide a R que re-renderice un plot a la resolución real del pane.
+    fn request_plot_rerender(&mut self, id: u64, width: u32, height: u32) {
+        if self.kernel.is_none() || width == 0 || height == 0 {
+            return;
+        }
+        let path = self
+            .paths
+            .session_dir
+            .join(format!("plot-render-{id}-{width}x{height}.png"));
+        let code = format!(
+            r#"local({{
+  f <- "{}"
+  grDevices::png(f, width = {}, height = {}, res = 96)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  tryCatch(grDevices::dev.copy(which = grDevices::dev.prev()), error = function(e) NULL)
+}})"#,
+            path.display(),
+            width,
+            height
+        );
+        self.execute(
+            code,
+            Dest::PlotRerender {
+                id,
+                path,
+                started: Instant::now(),
+            },
+        );
+    }
+
+    fn finish_plot_rerender(&mut self, id: u64, path: &Path) {
+        if let Ok(bytes) = std::fs::read(path) {
+            // Un PNG válido pesa bastante más que un archivo vacío.
+            if bytes.len() > 100 {
+                self.plots.replace_png(id, bytes);
+                self.status = "plot re-renderizado".into();
+            }
+        }
+        std::fs::remove_file(path).ok();
         self.bump();
     }
 
@@ -3776,6 +4633,9 @@ impl Session {
                             self.finish_query(kind, &path, true)
                         }
                         Some(Dest::Install { path, .. }) => self.finish_install(&path, true),
+                        Some(Dest::PlotRerender { id, path, .. }) => {
+                            self.finish_plot_rerender(id, &path)
+                        }
                         _ => {}
                     }
                 }
@@ -3798,6 +4658,9 @@ impl Session {
                 // El archivo ya está cerrado cuando el kernel responde.
                 Some(Dest::Query { kind, path, .. }) => self.finish_query(kind, &path, true),
                 Some(Dest::Install { path, .. }) => self.finish_install(&path, true),
+                Some(Dest::PlotRerender { id, path, .. }) => {
+                    self.finish_plot_rerender(id, &path)
+                }
                 // La consola no espera nada: no acumular en `pending`.
                 _ => {}
             }
@@ -3902,6 +4765,9 @@ impl Session {
                 Dest::Query { kind, started, .. } => started.elapsed() > kind.timeout(),
                 // Instalar puede tardar minutos (compilar o bajar de CRAN).
                 Dest::Install { started, .. } => started.elapsed() > Duration::from_secs(3600),
+                Dest::PlotRerender { started, .. } => {
+                    started.elapsed() > Duration::from_secs(60)
+                }
                 Dest::Console => false,
             })
             .map(|(k, _)| k.clone())
@@ -3910,6 +4776,9 @@ impl Session {
             match self.pending.remove(&key) {
                 Some(Dest::Query { kind, path, .. }) => self.finish_query(kind, &path, false),
                 Some(Dest::Install { path, .. }) => self.finish_install(&path, false),
+                Some(Dest::PlotRerender { id, path, .. }) => {
+                    self.finish_plot_rerender(id, &path)
+                }
                 _ => {}
             }
             changed = true;
@@ -4011,6 +4880,7 @@ impl Session {
         SessionFile {
             version: 1,
             cwd: self.cwd.display().to_string(),
+            name: self.session_name.clone(),
             history: self.console.history.clone(),
             cursors,
             breakpoints: self
@@ -4085,10 +4955,107 @@ impl Session {
         }
     }
 
+    /// Reconstruye panes, layout y pane enfocado de un `SavedWorkspace`
+    /// (usado al restaurar la sesión y por `:layout <nombre>`).
+    fn build_workspace_views(
+        &mut self,
+        saved: &SavedWorkspace,
+        cursors: &[SavedCursor],
+    ) -> Option<(HashMap<PaneId, Pane>, LayoutNode, PaneId)> {
+        let mut panes = HashMap::new();
+        for sp in &saved.panes {
+            let mut views = Vec::new();
+            for sv in &sp.views {
+                let kind = match sv.kind.as_str() {
+                    "editor" => {
+                        let path = sv.path.clone().map(PathBuf::from).unwrap_or_default();
+                        match EditorState::open(path.clone()) {
+                            Ok(mut ed) => {
+                                if let Some(cur) = cursors
+                                    .iter()
+                                    .find(|c| c.path == path.display().to_string())
+                                {
+                                    ed.set_cursor_xy(cur.x, cur.y);
+                                    ed.area.vscroll.offset = cur.scroll;
+                                }
+                                if let Some(draft) =
+                                    autosave::read_draft(&self.drafts_dir(), &path)
+                                {
+                                    let stamp = file_stamp(&path).unwrap_or((0, 0));
+                                    if draft.base_mtime_ns == stamp.0
+                                        && draft.base_size == stamp.1
+                                    {
+                                        ed.set_text(&draft.text);
+                                        ed.dirty = true;
+                                    }
+                                }
+                                self.attach_buffer(&mut ed);
+                                ViewKind::Editor(Box::new(ed))
+                            }
+                            Err(_) => continue,
+                        }
+                    }
+                    "console" => ViewKind::Console,
+                    "plots" => ViewKind::Plots,
+                    "environment" => ViewKind::Environment,
+                    "history" => ViewKind::History,
+                    "help" => ViewKind::Help,
+                    "packages" => ViewKind::Packages,
+                    "dataviewer" => ViewKind::DataViewer,
+                    "graveyard" => ViewKind::Graveyard,
+                    "diagnostics" => ViewKind::Diagnostics,
+                    "debug" => ViewKind::Debug,
+                    "jobs" => ViewKind::Jobs,
+                    "viewer" => {
+                        if let Some(path) = &sv.path {
+                            self.viewer.open_file(Path::new(path));
+                        }
+                        ViewKind::Viewer
+                    }
+                    "files" => ViewKind::Files(FilesState::new(
+                        sv.cwd.clone().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone()),
+                    )),
+                    "terminal" => ViewKind::Terminal(TerminalState::new(
+                        sv.cwd.clone().map(PathBuf::from).unwrap_or_else(|| self.cwd.clone()),
+                    )),
+                    _ => continue,
+                };
+                views.push(View {
+                    id: self.next_view,
+                    kind,
+                });
+                self.next_view += 1;
+            }
+            if views.is_empty() {
+                continue;
+            }
+            let active = sp.active.min(views.len() - 1);
+            panes.insert(
+                sp.id,
+                Pane {
+                    id: sp.id,
+                    views,
+                    active,
+                },
+            );
+        }
+        if panes.is_empty() {
+            return None;
+        }
+        let layout = restore_layout(&saved.layout);
+        let focused = if panes.contains_key(&saved.focused_pane) {
+            saved.focused_pane
+        } else {
+            *panes.keys().next().unwrap()
+        };
+        Some((panes, layout, focused))
+    }
+
     fn restore(&mut self, sf: SessionFile) -> bool {
         if sf.workspaces.is_empty() {
             return false;
         }
+        self.session_name = sf.name.clone();
         self.console.history = sf.history;
         self.breakpoints = sf
             .breakpoints
@@ -4096,97 +5063,14 @@ impl Session {
             .map(|b| (PathBuf::from(b.path), b.lines.into_iter().collect()))
             .collect();
         let cursors = sf.cursors.clone();
-        let mut workspaces = Vec::new();
-        for saved in sf.workspaces {
-            let mut panes = HashMap::new();
-            for sp in saved.panes {
-                let mut views = Vec::new();
-                for sv in sp.views {
-                    let kind = match sv.kind.as_str() {
-                        "editor" => {
-                            let path = sv.path.map(PathBuf::from).unwrap_or_default();
-                            match EditorState::open(path.clone()) {
-                                Ok(mut ed) => {
-                                    if let Some(cur) = cursors
-                                        .iter()
-                                        .find(|c| c.path == path.display().to_string())
-                                    {
-                                        ed.set_cursor_xy(cur.x, cur.y);
-                                        ed.area.vscroll.offset = cur.scroll;
-                                    }
-                                    if let Some(draft) =
-                                        autosave::read_draft(&self.drafts_dir(), &path)
-                                    {
-                                        let stamp = file_stamp(&path).unwrap_or((0, 0));
-                                        if draft.base_mtime_ns == stamp.0
-                                            && draft.base_size == stamp.1
-                                        {
-                                            ed.set_text(&draft.text);
-                                            ed.dirty = true;
-                                        }
-                                    }
-                                    self.attach_buffer(&mut ed);
-                                    ViewKind::Editor(Box::new(ed))
-                                }
-                                Err(_) => continue,
-                            }
-                        }
-                        "console" => ViewKind::Console,
-                        "plots" => ViewKind::Plots,
-                        "environment" => ViewKind::Environment,
-                        "history" => ViewKind::History,
-                        "help" => ViewKind::Help,
-                        "packages" => ViewKind::Packages,
-                        "dataviewer" => ViewKind::DataViewer,
-                        "graveyard" => ViewKind::Graveyard,
-                        "diagnostics" => ViewKind::Diagnostics,
-                        "debug" => ViewKind::Debug,
-                        "jobs" => ViewKind::Jobs,
-                        "viewer" => {
-                            if let Some(path) = &sv.path {
-                                self.viewer.open_file(Path::new(path));
-                            }
-                            ViewKind::Viewer
-                        }
-                        "files" => ViewKind::Files(FilesState::new(
-                            sv.cwd.map(PathBuf::from).unwrap_or_else(|| self.cwd.clone()),
-                        )),
-                        "terminal" => ViewKind::Terminal(TerminalState::new(
-                            sv.cwd.map(PathBuf::from).unwrap_or_else(|| self.cwd.clone()),
-                        )),
-                        _ => continue,
-                    };
-                    views.push(View {
-                        id: self.next_view,
-                        kind,
-                    });
-                    self.next_view += 1;
-                }
-                if views.is_empty() {
-                    continue;
-                }
-                let active = sp.active.min(views.len() - 1);
-                panes.insert(
-                    sp.id,
-                    Pane {
-                        id: sp.id,
-                        views,
-                        active,
-                    },
-                );
-            }
-            if panes.is_empty() {
+        let mut workspaces: Vec<Workspace> = Vec::new();
+        for saved in &sf.workspaces {
+            let Some((panes, layout, focused)) = self.build_workspace_views(saved, &cursors) else {
                 continue;
-            }
-            let layout = restore_layout(&saved.layout);
-            let focused = if panes.contains_key(&saved.focused_pane) {
-                saved.focused_pane
-            } else {
-                *panes.keys().next().unwrap()
             };
             workspaces.push(Workspace {
                 id: saved.id,
-                name: saved.name,
+                name: saved.name.clone(),
                 layout,
                 focused,
                 panes,
@@ -4281,6 +5165,12 @@ impl Session {
         terminal
             .draw(|f| self.draw(f, id, &mut cursor))
             .ok()?;
+        if let Some((plot_id, (w, h))) =
+            self.plots
+                .take_rerender(Instant::now(), Duration::from_millis(250))
+        {
+            self.request_plot_rerender(plot_id, w, h);
+        }
         let new = terminal.backend().buffer().clone();
         let client = self.clients.get_mut(&id)?;
         let full = match &client.last {
@@ -4319,6 +5209,12 @@ impl Session {
         let cmdline_input = client.cmdline.input.clone();
         let cmdline_cursor = client.cmdline.cursor;
         let cmdline_sugg = client.cmdline.suggestion.clone();
+        let toolbar_on = client.toolbar && area.width >= 60;
+        let last_mouse = client.last_mouse;
+        let cell_px = {
+            let (w, h) = client.caps.cell_px;
+            if w == 0 || h == 0 { (8, 16) } else { (w, h) }
+        };
 
         let theme = Theme::get();
         f.render_widget(
@@ -4326,12 +5222,26 @@ impl Session {
             area,
         );
 
-        let rows = Layout::vertical([
-            Constraint::Length(1),
-            Constraint::Min(3),
-            Constraint::Length(1),
-        ])
-        .split(area);
+        let constraints = if toolbar_on {
+            vec![
+                Constraint::Length(1),
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(1),
+            ]
+        } else {
+            vec![
+                Constraint::Length(1),
+                Constraint::Min(3),
+                Constraint::Length(1),
+            ]
+        };
+        let rows = Layout::vertical(constraints).split(area);
+        let (toolbar_rect, body_rect, status_rect) = if toolbar_on {
+            (Some(rows[1]), rows[2], rows[3])
+        } else {
+            (None, rows[1], rows[2])
+        };
 
         // Taskbar.
         let mut spans = vec![Span::styled(
@@ -4375,8 +5285,43 @@ impl Session {
         }
         f.render_widget(Paragraph::new(Line::from(spans)), rows[0]);
 
+        // Barra de menús.
+        let mut toolbar_hits: Vec<(u16, u16, u16, usize)> = Vec::new();
+        let open_menu = self.clients.get(&id).and_then(|c| c.menu);
+        if let Some(rect) = toolbar_rect {
+            let mut spans = Vec::new();
+            let mut x = rect.x;
+            for (i, (label, _)) in MENUS.iter().enumerate() {
+                let text = format!(" {label} ");
+                let width = text.chars().count() as u16;
+                let hovered = matches!(
+                    last_mouse,
+                    Some((my, mx)) if my == rect.y && mx >= x && mx < x + width
+                );
+                let active = open_menu.map(|m| m.index == i).unwrap_or(false);
+                let style = if hovered || active {
+                    TStyle::default()
+                        .fg(Color::Black)
+                        .bg(theme.accent.0)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    TStyle::default().fg(theme.accent.0)
+                };
+                spans.push(Span::styled(text, style));
+                toolbar_hits.push((rect.y, x, x + width, i));
+                x += width;
+            }
+            f.render_widget(Paragraph::new(Line::from(spans)), rect);
+        }
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.toolbar_hits = toolbar_hits.clone();
+        }
+
         // Body.
         let mut hit_rects: Vec<(PaneId, Rect)> = Vec::new();
+        let mut tab_hits: Vec<(PaneId, u16, u16, usize)> = Vec::new();
+        let mut view_hits: Vec<(PaneId, u16, u16, ViewAction)> = Vec::new();
+        let mut split_hits: Vec<SplitHit> = Vec::new();
         if let Some(ws_idx) = self.workspaces.iter().position(|w| w.id == active_ws) {
             let Session {
                 workspaces,
@@ -4400,8 +5345,10 @@ impl Session {
                 ..
             } = self;
             let ws = &mut workspaces[ws_idx];
-            let rects = layout_rects(&ws.layout, rows[1]);
+            let rects = layout_rects(&ws.layout, body_rect);
             hit_rects = rects.clone();
+            split_hits.clear();
+            collect_splits(&ws.layout, body_rect, &mut Vec::new(), &mut split_hits);
             for (pane_id, rect) in rects {
                 let focused = pane_id == ws.focused;
                 let Some(pane) = ws.panes.get_mut(&pane_id) else {
@@ -4411,13 +5358,26 @@ impl Session {
                     f, pane, rect, focused, console, plots, env, help, packages, history,
                     dataviewer, viewer, graveyard, diagnostics, *diag_selected,
                     hover.as_deref(), completion.as_ref(), breakpoints,
-                    debug, &jobs.jobs, jobs_state, cursor,
+                    debug, &jobs.jobs, jobs_state, cursor, &mut tab_hits, &mut view_hits,
+                    cell_px,
                 );
             }
         }
 
         if let Some(client) = self.clients.get_mut(&id) {
             client.rects = hit_rects;
+            client.tab_hits = tab_hits;
+            client.view_hits = view_hits;
+            client.splits = split_hits;
+        }
+
+        // Popup del menú abierto.
+        let mut menu_rect = None;
+        if let Some(menu) = self.clients.get(&id).and_then(|c| c.menu) {
+            menu_rect = draw_menu(f, menu, &toolbar_hits, body_rect, theme);
+        }
+        if let Some(client) = self.clients.get_mut(&id) {
+            client.menu_rect = menu_rect;
         }
 
         // Status (o consola de comandos).
@@ -4439,16 +5399,17 @@ impl Session {
                 Span::styled(after.to_string(), TStyle::default()),
                 Span::styled(rest, TStyle::default().fg(theme.muted.0)),
             ]);
-            f.render_widget(Paragraph::new(line), rows[2]);
-            let x = rows[2].x
-                + 1
-                + before.chars().count() as u16;
-            *cursor = Some((x.min(rows[2].right().saturating_sub(1)), rows[2].y));
+            f.render_widget(Paragraph::new(line), status_rect);
+            let x = status_rect.x + 1 + before.chars().count() as u16;
+            *cursor = Some((
+                x.min(status_rect.right().saturating_sub(1)),
+                status_rect.y,
+            ));
             return;
         }
         let (mode_label, mode_color) = match mode {
             Mode::Normal => ("NORMAL", theme.mode_normal.0),
-            Mode::Interact => ("INTERACT", theme.mode_interact.0),
+            Mode::Insert => ("INSERT", theme.mode_interact.0),
             Mode::Visual => ("VISUAL", theme.mode_visual.0),
         };
         let mut status_spans = vec![Span::styled(
@@ -4511,7 +5472,7 @@ impl Session {
                 TStyle::default().fg(theme.warning.0),
             ));
         }
-        f.render_widget(Paragraph::new(Line::from(status_spans)), rows[2]);
+        f.render_widget(Paragraph::new(Line::from(status_spans)), status_rect);
     }
 }
 
@@ -4522,6 +5483,67 @@ fn ct_button(b: MouseButton) -> CtMouseButton {
         MouseButton::Middle => CtMouseButton::Middle,
         MouseButton::Other => CtMouseButton::Left,
     }
+}
+
+/// Archivos iniciales de un proyecto (`:newproject`).
+fn project_template(name: &str, template: &str) -> Vec<(&'static str, String)> {
+    let pkg: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '.' })
+        .collect();
+    let pkg = if pkg.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        pkg
+    } else {
+        format!("pkg{pkg}")
+    };
+    let rproj = format!(
+        "Version: 1.0\n\nRestoreWorkspace: No\nSaveWorkspace: No\nAlwaysSaveHistory: Default\n\nEnableCodeIndexing: Yes\nUseSpacesForTab: Yes\nNumSpacesForTab: 2\nRnwWeave: knitr\nLaTeX: pdfLaTeX\n"
+    );
+    let mut out: Vec<(&'static str, String)> = Vec::new();
+    match template {
+        "r-package" => {
+            out.push((
+                "DESCRIPTION",
+                format!(
+                    "Package: {pkg}\nTitle: Lo que hace el paquete\nVersion: 0.0.0.9000\nAuthors@R: person(\"Nombre\", \"Apellido\", email = \"tu@email.com\", role = c(\"aut\", \"cre\"))\nDescription: Una descripción breve del paquete.\nLicense: MIT + file LICENSE\nEncoding: UTF-8\nRoxygenNote: 7.3.2\n"
+                ),
+            ));
+            out.push(("NAMESPACE", "export(hello)\n".into()));
+            out.push((
+                "R/hello.R",
+                "#' Saluda\n#'\n#' @param who Nombre\n#' @export\nhello <- function(who = \"mundo\") {\n  paste(\"Hola,\", who)\n}\n".into(),
+            ));
+            out.push((
+                "tests/testthat.R",
+                "library(testthat)\nlibrary(testPackage)\n\ntest_check(\"testPackage\")\n"
+                    .replace("testPackage", &pkg),
+            ));
+            out.push((
+                "tests/testthat/test-hello.R",
+                "test_that(\"hello saluda\", {\n  expect_equal(hello(\"R\"), \"Hola, R\")\n})\n".into(),
+            ));
+            out.push(("LICENSE", "YEAR: 2026\nCOPYRIGHT HOLDER: Autor\n".into()));
+        }
+        "quarto" => {
+            out.push((
+                "_quarto.yml",
+                format!("project:\n  type: default\ntitle: \"{name}\"\n"),
+            ));
+            out.push((
+                "index.qmd",
+                "---\ntitle: \"Inicio\"\n---\n\n## Hola\n\n```{r}\n1 + 1\n```\n".into(),
+            ));
+        }
+        "shiny" => {
+            out.push((
+                "app.R",
+                "library(shiny)\n\nui <- fluidPage(\n  titlePanel(\"Hola\"),\n  sliderInput(\"n\", \"Número\", 1, 100, 50),\n  plotOutput(\"hist\")\n)\n\nserver <- function(input, output, session) {\n  output$hist <- renderPlot(hist(rnorm(input$n)))\n}\n\nshinyApp(ui, server)\n".into(),
+            ));
+        }
+        _ => {}
+    }
+    out.push((Box::leak(format!("{name}.Rproj").into_boxed_str()), rproj));
+    out
 }
 
 fn simple_view(kind: &str) -> SavedView {
@@ -4598,6 +5620,8 @@ const KEY_CHEATSHEET: &str = "\
 - `Alt+Supr` y luego flecha: vista anterior/siguiente (←/→) o primera/última (↑/↓)
 - `Alt+e f o h p v g d j b t H`: Environment, Files, Plots, History, Packages,
   Viewer, Graveyard, Diagnostics, Jobs, Debug, Terminal, Help
+- `:mouse on`: click, rueda, arrastre (bordes de pane incluidos), doble click
+- En Help: `/` busca, `n/N` salta, `Esc` limpia
 
 ## Editor (modo Normal)
 
@@ -4617,7 +5641,11 @@ const KEY_CHEATSHEET: &str = "\
 `:ws <n|next|prev|new|close> :ls` · `:env :files :plots :term :console :history
 :help <tema> :packages :install <pkg> :viewer :graveyard :diag :jobs :debug`
 `:job [archivo] :stopjob` · `:bp :bl :continue :next :stepin :stepout :stop :browser`
-`:detach :keys :mouse on|off`
+`:add <n> <cmd> :del <n> :aliases` · `:layout [save|delete] <n>`
+`:enew :undo :redo :find :run :source :paste :clearplots`
+`:plot next|prev|goto <id>|save <n>|list`
+`:newproject <ruta> [template] [--no-git]`
+`:detach :keys :mouse on|off :toolbar on|off :session name <n>`
 ";
 
 fn parent_id(msg: &JupyterMessage) -> Option<String> {
@@ -4688,6 +5716,85 @@ fn layout_rects(node: &LayoutNode, area: Rect) -> Vec<(PaneId, Rect)> {
     }
     walk(node, area, &mut out);
     out
+}
+
+/// Reparte `area` según el split (mismo criterio que el render).
+fn split_chunks(area: Rect, dir: SplitDir, ratio: u16) -> (Rect, Rect) {
+    let ratio = ratio.clamp(10, 90);
+    let chunks = match dir {
+        SplitDir::Vertical => Layout::horizontal([
+            Constraint::Percentage(ratio),
+            Constraint::Percentage(100 - ratio),
+        ])
+        .split(area),
+        SplitDir::Horizontal => Layout::vertical([
+            Constraint::Percentage(ratio),
+            Constraint::Percentage(100 - ratio),
+        ])
+        .split(area),
+    };
+    (chunks[0], chunks[1])
+}
+
+/// Registra cada split con su área, orientación, ratio y camino en el árbol.
+fn collect_splits(
+    node: &LayoutNode,
+    area: Rect,
+    path: &mut Vec<bool>,
+    out: &mut Vec<SplitHit>,
+) {
+    if let LayoutNode::Split {
+        dir,
+        ratio,
+        first,
+        second,
+    } = node
+    {
+        out.push(SplitHit {
+            path: path.clone(),
+            dir: *dir,
+            area,
+            ratio: *ratio,
+        });
+        let (a, b) = split_chunks(area, *dir, *ratio);
+        path.push(false);
+        collect_splits(first, a, path, out);
+        path.pop();
+        path.push(true);
+        collect_splits(second, b, path, out);
+        path.pop();
+    }
+}
+
+fn split_at_mut<'a>(node: &'a mut LayoutNode, path: &[bool]) -> Option<&'a mut LayoutNode> {
+    if path.is_empty() {
+        return Some(node);
+    }
+    match node {
+        LayoutNode::Split { first, second, .. } => {
+            if path[0] {
+                split_at_mut(second, &path[1..])
+            } else {
+                split_at_mut(first, &path[1..])
+            }
+        }
+        _ => None,
+    }
+}
+
+/// ¿El click cae en el borde de este split?
+fn split_boundary_hit(hit: &SplitHit, col: u16, row: u16) -> bool {
+    if !hit
+        .area
+        .contains(ratatui::layout::Position::new(col, row))
+    {
+        return false;
+    }
+    let (_, b) = split_chunks(hit.area, hit.dir, hit.ratio);
+    match hit.dir {
+        SplitDir::Vertical => col == b.x || col + 1 == b.x,
+        SplitDir::Horizontal => row == b.y || row + 1 == b.y,
+    }
 }
 
 fn replace_leaf(node: &mut LayoutNode, target: PaneId, replacement: LayoutNode) -> bool {
@@ -4856,6 +5963,69 @@ fn default_workspace(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Dibuja el popup de un menú y devuelve su rect (hit testing).
+fn draw_menu(
+    f: &mut Frame,
+    menu: MenuState,
+    toolbar_hits: &[(u16, u16, u16, usize)],
+    body_rect: Rect,
+    theme: &Theme,
+) -> Option<Rect> {
+    let (title, entries) = MENUS.get(menu.index)?;
+    let x = toolbar_hits
+        .iter()
+        .find(|(_, _, _, i)| *i == menu.index)
+        .map(|(_, x0, _, _)| *x0)
+        .unwrap_or(body_rect.x);
+    let width = entries
+        .iter()
+        .map(|(label, _)| label.chars().count())
+        .max()
+        .unwrap_or(8) as u16
+        + 4;
+    let height = entries.len() as u16 + 2;
+    let area = f.area();
+    let rect = Rect::new(
+        x.min(area.right().saturating_sub(width)),
+        body_rect.y.min(area.bottom().saturating_sub(height)),
+        width,
+        height,
+    );
+    f.render_widget(Clear, rect);
+    let inner_width = width.saturating_sub(2) as usize;
+    let lines: Vec<Line> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (label, cmd))| {
+            let style = if i == menu.selected {
+                TStyle::default()
+                    .fg(Color::Black)
+                    .bg(theme.accent.0)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                TStyle::default()
+            };
+            // `»` = abre la consola `:` para completar.
+            let mut text = format!(" {label} ");
+            if cmd.ends_with(' ') {
+                text.push('»');
+            }
+            let pad = inner_width.saturating_sub(text.chars().count());
+            text.push_str(&" ".repeat(pad));
+            Line::from(Span::styled(text, style))
+        })
+        .collect();
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .title(format!(" {title} "))
+                .border_style(TStyle::default().fg(theme.border_focused.0)),
+        ),
+        rect,
+    );
+    Some(rect)
+}
+
 fn draw_pane(
     f: &mut Frame,
     pane: &mut Pane,
@@ -4879,12 +6049,17 @@ fn draw_pane(
     jobs: &[Job],
     jobs_state: &mut JobsState,
     cursor: &mut Option<(u16, u16)>,
+    tab_hits: &mut Vec<(PaneId, u16, u16, usize)>,
+    view_hits: &mut Vec<(PaneId, u16, u16, ViewAction)>,
+    cell_px: (u16, u16),
 ) {
     let theme = Theme::get();
     let mut tabs = Vec::new();
+    let mut tab_x = rect.x + 1;
     for (i, view) in pane.views.iter().enumerate() {
         if i > 0 {
             tabs.push(Span::styled("│", TStyle::default().fg(theme.border.0)));
+            tab_x += 1;
         }
         let style = if i == pane.active {
             TStyle::default()
@@ -4895,7 +6070,11 @@ fn draw_pane(
                 .fg(theme.muted.0)
                 .add_modifier(Modifier::DIM)
         };
-        tabs.push(Span::styled(format!(" {} ", view.kind.title()), style));
+        let label = format!(" {} ", view.kind.title());
+        let width = label.chars().count() as u16;
+        tab_hits.push((pane.id, tab_x, tab_x + width, i));
+        tab_x += width;
+        tabs.push(Span::styled(label, style));
     }
     let block = Block::bordered()
         .title(Line::from(tabs))
@@ -4945,7 +6124,53 @@ fn draw_pane(
         }
         ViewKind::Console => console.render(f, inner, focused, cursor),
         ViewKind::Plots => {
-            let lines = plots.render(inner.width, inner.height);
+            let total = plots.len();
+            let active = plots.active;
+            let id = plots.active_id().unwrap_or(0);
+            // Resolución real pedida a R: celdas × píxeles por celda.
+            let target = (
+                inner.width as u32 * cell_px.0 as u32,
+                inner.height.saturating_sub(1) as u32 * cell_px.1 as u32,
+            );
+            plots.set_target(target);
+            let mut header = Vec::new();
+            let mut x = inner.x;
+            if total > 0 {
+                header.push(Span::styled(
+                    " ◀ ",
+                    TStyle::default()
+                        .fg(theme.accent.0)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                view_hits.push((pane.id, x, x + 3, ViewAction::PlotPrev));
+                x += 3;
+                let label = format!(
+                    "{}/{} · plot {id} · {}×{} ",
+                    active + 1,
+                    total,
+                    target.0,
+                    target.1
+                );
+                header.push(Span::styled(
+                    label.clone(),
+                    TStyle::default().add_modifier(Modifier::BOLD),
+                ));
+                x += label.chars().count() as u16;
+                header.push(Span::styled(
+                    " ▶ ",
+                    TStyle::default()
+                        .fg(theme.accent.0)
+                        .add_modifier(Modifier::BOLD),
+                ));
+                view_hits.push((pane.id, x, x + 3, ViewAction::PlotNext));
+            } else {
+                header.push(Span::styled(
+                    " sin plots ",
+                    TStyle::default().add_modifier(Modifier::DIM),
+                ));
+            }
+            let mut lines = vec![Line::from(header)];
+            lines.extend(plots.render(inner.width, inner.height.saturating_sub(1)));
             f.render_widget(Paragraph::new(lines), inner);
         }
         ViewKind::Environment => env.render(f, inner),
@@ -5248,11 +6473,11 @@ mod tests {
         s.handle_input(id, key(KeyCode::Char('d')));
         assert_eq!(s.focused_editor(id).unwrap().text(), "tres\n");
 
-        // `ciw`: cambia la palabra y entra a Interact.
+        // `ciw`: cambia la palabra y entra a Insert.
         s.handle_input(id, key(KeyCode::Char('c')));
         s.handle_input(id, key(KeyCode::Char('i')));
         s.handle_input(id, key(KeyCode::Char('w')));
-        assert_eq!(s.mode(id), Mode::Interact);
+        assert_eq!(s.mode(id), Mode::Insert);
         for c in "cuatro".chars() {
             s.handle_input(id, key(KeyCode::Char(c)));
         }
@@ -5330,6 +6555,357 @@ mod tests {
         assert_eq!(s.focused_editor(id).unwrap().text(), "abcZ\n");
     }
 
+    fn temp_commands(s: &mut Session, name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("mysis-cmds-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        s.commands_path = dir.join("commands.toml");
+        s.commands = CommandsFile::default();
+        dir
+    }
+
+    #[test]
+    fn alias_expands_and_persists() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        let dir = temp_commands(&mut s, "alias");
+
+        cmd(&mut s, id, "add dbg jobs");
+        assert_eq!(s.commands.aliases.get("dbg").map(String::as_str), Some("jobs"));
+        cmd(&mut s, id, "dbg");
+        assert_eq!(s.focused_tag(id), Some(ViewTag::Jobs));
+
+        // Persistió en commands.toml.
+        let saved = CommandsFile::load(&s.commands_path);
+        assert_eq!(saved.aliases.get("dbg").map(String::as_str), Some("jobs"));
+
+        cmd(&mut s, id, "del dbg");
+        assert!(s.commands.aliases.is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn alias_recursion_is_capped() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        let dir = temp_commands(&mut s, "rec");
+        cmd(&mut s, id, "add a a");
+        cmd(&mut s, id, "a");
+        assert!(s.status.contains("recursión"), "status: {}", s.status);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn layout_save_apply_and_delete() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        let dir = temp_commands(&mut s, "layout");
+        cmd(&mut s, id, "vsp");
+        assert_eq!(s.workspaces[0].panes.len(), 5);
+        cmd(&mut s, id, "layout save cinco");
+        cmd(&mut s, id, "only");
+        assert_eq!(s.workspaces[0].panes.len(), 1);
+        cmd(&mut s, id, "layout cinco");
+        assert_eq!(s.workspaces[0].panes.len(), 5);
+        cmd(&mut s, id, "layout delete cinco");
+        assert!(!s.commands.layouts.contains_key("cinco"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn new_project_writes_template() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        let dir = std::env::temp_dir().join(format!("mysis-proj-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        cmd(
+            &mut s,
+            id,
+            &format!("newproject {} r-package --no-git", dir.display()),
+        );
+        assert!(dir.join("DESCRIPTION").exists());
+        assert!(dir.join("NAMESPACE").exists());
+        assert!(dir.join("R/hello.R").exists());
+        assert!(dir.join("tests/testthat/test-hello.R").exists());
+        assert!(dir.join(".gitignore").exists());
+        assert!(!dir.join(".git").exists());
+        assert!(s.status.starts_with("proyecto creado"), "status: {}", s.status);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn enew_opens_scratch_editor() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.cwd = std::env::temp_dir().join(format!("mysis-scratch-{}", std::process::id()));
+        std::fs::create_dir_all(&s.cwd).unwrap();
+        cmd(&mut s, id, "enew");
+        let ed = s.focused_editor(id).unwrap();
+        assert!(ed.path.ends_with("scratch-1.R"), "path: {:?}", ed.path);
+        std::fs::remove_dir_all(&s.cwd).ok();
+    }
+
+    #[test]
+    fn insert_key_enters_insert_mode() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        temp_editor(&mut s, id, "insert.R", "abc\n");
+        let _ = s.render_for(id);
+        s.handle_input(id, key(KeyCode::Insert));
+        assert_eq!(s.mode(id), Mode::Insert);
+        s.handle_input(id, key(KeyCode::Esc));
+        assert_eq!(s.mode(id), Mode::Normal);
+    }
+
+    #[test]
+    fn session_name_persists() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        cmd(&mut s, id, "session name mi-proyecto");
+        assert_eq!(s.session_name.as_deref(), Some("mi-proyecto"));
+        cmd(&mut s, id, "name otro");
+        assert_eq!(s.session_name.as_deref(), Some("otro"));
+        cmd(&mut s, id, "session name mi-proyecto");
+        assert_eq!(s.session_info(None).name.as_deref(), Some("mi-proyecto"));
+        let saved = s.to_session_file();
+        let mut other = session();
+        assert!(other.restore(saved));
+        assert_eq!(other.session_name.as_deref(), Some("mi-proyecto"));
+    }
+
+    #[test]
+    fn window_client_ws_new_opens_a_window() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.set_window(id, true);
+        let before = s.clients[&id].active_ws;
+        cmd(&mut s, id, "ws new");
+        assert_eq!(s.clients[&id].active_ws, before);
+        let out = s.take_outbox(id);
+        assert!(
+            matches!(out.first(), Some(Response::OpenWindow(_))),
+            "outbox: {out:?}"
+        );
+
+        // Sin modo ventana cambia de workspace en la misma terminal.
+        s.set_window(id, false);
+        cmd(&mut s, id, "ws new");
+        assert_ne!(s.clients[&id].active_ws, before);
+    }
+
+    #[test]
+    fn mouse_click_switches_pane_tab() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        let _ = s.render_for(id);
+        let (pane, x0, _, _) = *s.clients[&id]
+            .tab_hits
+            .iter()
+            .find(|(p, _, _, i)| *p == 4 && *i == 1)
+            .expect("pestaña Plots del pane 4");
+        let y = s.clients[&id]
+            .rects
+            .iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, r)| r.y)
+            .unwrap();
+        s.handle_input(
+            id,
+            InputEvent::Mouse {
+                action: MouseAction::Down(MouseButton::Left),
+                row: y,
+                col: x0 + 1,
+                mods: Mods::default(),
+            },
+        );
+        assert_eq!(s.workspaces[0].focused, pane);
+        assert_eq!(s.focused_tag(id), Some(ViewTag::Plots));
+    }
+
+    #[test]
+    fn plot_commands_navigate_and_save() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.plots.add_png(b"PNG1".to_vec());
+        s.plots.add_png(b"PNG2".to_vec());
+        assert_eq!(s.plots.active_id(), Some(2));
+        cmd(&mut s, id, "plot prev");
+        assert_eq!(s.plots.active_id(), Some(1));
+        cmd(&mut s, id, "plot goto 2");
+        assert_eq!(s.plots.active_id(), Some(2));
+
+        let dir = std::env::temp_dir().join(format!("mysis-plot-cmd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        s.cwd = dir.clone();
+        cmd(&mut s, id, "plot goto 1 save miplot");
+        assert!(dir.join("miplot.png").exists());
+        assert_eq!(std::fs::read(dir.join("miplot.png")).unwrap(), b"PNG1");
+
+        cmd(&mut s, id, "plot goto 99");
+        assert!(s.status.contains("no existe"), "status: {}", s.status);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn mouse_drag_resizes_split() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        let _ = s.render_for(id);
+        let hit = s.clients[&id]
+            .splits
+            .iter()
+            .find(|h| h.path.is_empty())
+            .cloned()
+            .expect("split raíz");
+        let (a, b) = split_chunks(hit.area, hit.dir, hit.ratio);
+        let (col, row) = match hit.dir {
+            SplitDir::Vertical => (b.x, a.y + 2),
+            SplitDir::Horizontal => (a.x + 2, b.y),
+        };
+        s.handle_input(
+            id,
+            InputEvent::Mouse {
+                action: MouseAction::Down(MouseButton::Left),
+                row,
+                col,
+                mods: Mods::default(),
+            },
+        );
+        assert!(s.clients[&id].drag_split.is_some());
+        let (col2, row2) = match hit.dir {
+            SplitDir::Vertical => (hit.area.x + hit.area.width / 2, row),
+            SplitDir::Horizontal => (col, hit.area.y + hit.area.height / 2),
+        };
+        s.handle_input(
+            id,
+            InputEvent::Mouse {
+                action: MouseAction::Drag(MouseButton::Left),
+                row: row2,
+                col: col2,
+                mods: Mods::default(),
+            },
+        );
+        let ratio = match &s.workspaces[0].layout {
+            LayoutNode::Split { ratio, .. } => *ratio,
+            _ => 0,
+        };
+        assert_eq!(ratio, 50);
+        s.handle_input(
+            id,
+            InputEvent::Mouse {
+                action: MouseAction::Up(MouseButton::Left),
+                row: row2,
+                col: col2,
+                mods: Mods::default(),
+            },
+        );
+        assert!(s.clients[&id].drag_split.is_none());
+    }
+
+    #[test]
+    fn plot_target_uses_cell_pixels() {
+        let mut s = session();
+        let caps = Caps {
+            images: false,
+            cell_px: (2, 4),
+            protocol: String::new(),
+        };
+        let (id, _r) = s.add_client(120, 40, "test".into(), caps);
+        s.plots.add_png(b"PNG".to_vec());
+        s.handle_input(id, alt(KeyCode::Char('o')));
+        let _ = s.render_for(id);
+        let (tw, th) = s.plots.target.expect("target");
+        // Es celdas × cell_px, no el tamaño del terminal.
+        assert!(tw >= 80 && th >= 40, "target: {tw}x{th}");
+        assert_eq!(tw % 2, 0);
+        assert_eq!(th % 4, 0);
+    }
+
+    #[test]
+    fn plot_rerender_reads_file() {
+        let mut s = session();
+        s.plots.add_png(b"PNG".to_vec());
+        let id = s.plots.active_id().unwrap();
+        let dir = std::env::temp_dir().join(format!("mysis-rerender-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plot.png");
+        let png = vec![7u8; 200];
+        std::fs::write(&path, &png).unwrap();
+        s.finish_plot_rerender(id, &path);
+        assert_eq!(s.plots.items[0].png, png);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn plot_arrows_are_clickable() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.plots.add_png(b"PNG1".to_vec());
+        s.plots.add_png(b"PNG2".to_vec());
+        s.handle_input(id, alt(KeyCode::Char('o')));
+        let _ = s.render_for(id);
+        let (pane, x0, _, _) = *s.clients[&id]
+            .view_hits
+            .iter()
+            .find(|(_, _, _, a)| *a == ViewAction::PlotNext)
+            .expect("flecha ▶");
+        let y = s.clients[&id]
+            .rects
+            .iter()
+            .find(|(p, _)| *p == pane)
+            .map(|(_, r)| r.y + 1)
+            .unwrap();
+        let before = s.plots.active;
+        s.handle_input(
+            id,
+            InputEvent::Mouse {
+                action: MouseAction::Down(MouseButton::Left),
+                row: y,
+                col: x0 + 1,
+                mods: Mods::default(),
+            },
+        );
+        assert_ne!(s.plots.active, before);
+    }
+
+    #[test]
+    fn toolbar_click_and_toggle() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.clients.get_mut(&id).unwrap().toolbar = true;
+        let _ = s.render_for(id);
+
+        // Click en el menú File y elegir "Abrir archivo" con hotkey.
+        let (y, x0, _, _) = *s.clients[&id]
+            .toolbar_hits
+            .iter()
+            .find(|h| h.3 == 0)
+            .expect("menú File");
+        s.handle_input(
+            id,
+            InputEvent::Mouse {
+                action: MouseAction::Down(MouseButton::Left),
+                row: y,
+                col: x0 + 1,
+                mods: Mods::default(),
+            },
+        );
+        assert!(s.clients[&id].menu.is_some());
+        let _ = s.render_for(id);
+        assert!(s.clients[&id].menu_rect.is_some());
+        // Hotkey 'a' = "Abrir archivo".
+        s.handle_input(id, key(KeyCode::Char('a')));
+        assert_eq!(s.clients[&id].menu.unwrap().selected, 1);
+        s.handle_input(id, key(KeyCode::Enter));
+        assert!(s.clients[&id].cmdline.active);
+        assert_eq!(s.clients[&id].cmdline.input, "e ");
+
+        s.handle_input(id, key(KeyCode::Esc));
+        cmd(&mut s, id, "toolbar off");
+        let _ = s.render_for(id);
+        assert!(s.clients[&id].toolbar_hits.is_empty());
+    }
+
     #[test]
     fn cmdline_quit_bang_detaches() {
         let mut s = session();
@@ -5393,10 +6969,16 @@ mod tests {
     }
 
     #[test]
-    fn colon_is_text_in_console() {
+    fn colon_in_console_depends_on_mode() {
         let mut s = session();
         let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
         s.workspaces[0].focused = 2;
+        // En Normal, `:` abre la consola de comandos.
+        s.handle_input(id, key(KeyCode::Char(':')));
+        assert!(s.clients[&id].cmdline.active);
+        s.handle_input(id, key(KeyCode::Esc));
+        // En Insert es texto de R.
+        s.handle_input(id, key(KeyCode::Char('i')));
         s.handle_input(id, key(KeyCode::Char(':')));
         assert!(!s.clients[&id].cmdline.active);
         assert_eq!(s.console.input, ":");

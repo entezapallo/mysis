@@ -257,6 +257,7 @@ fn handle_request(
         Request::SaveFile => session.save_file(id),
         Request::OpenTerminal => session.open_terminal_focused(id),
         Request::QueryEnv => session.request_env(),
+        Request::SetWindow { enabled } => session.set_window(id, enabled),
         Request::List => {
             let info = session.session_info(Some(id));
             write_msg(writer, &Response::SessionInfo(info))?;

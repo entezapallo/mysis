@@ -51,6 +51,10 @@ struct ScreenState {
     mouse: Option<bool>,
     /// Captura de ratón activa (`:mouse on`).
     mouse_on: bool,
+    /// `:ws new` en modo ventana: abrir otra ventana para ese workspace.
+    open_window: Option<u32>,
+    /// `:newproject` en modo ventana: abrir ventana en ese directorio.
+    open_window_dir: Option<String>,
 }
 
 pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()> {
@@ -65,7 +69,11 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
             width,
             height,
             term: std::env::var("TERM").unwrap_or_else(|_| "unknown".into()),
-            caps: Default::default(),
+            caps: crate::server::protocol::Caps {
+                images: std::env::var_os("MYSIS_IMAGES").is_some(),
+                cell_px: cell_px(width, height),
+                protocol: String::new(),
+            },
         },
     )?;
     let welcome: Response = read_msg(&mut stream).context("esperando Welcome")?;
@@ -109,6 +117,10 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
     if let Some(file) = file {
         write_msg(&mut stream, &Request::OpenFile { path: file })?;
     }
+    // En modo ventana el server debe saberlo para `:ws new`.
+    if std::env::var_os("MYSIS_WINDOW").is_some() {
+        write_msg(&mut stream, &Request::SetWindow { enabled: true })?;
+    }
 
     // `mouse.enabled` en config.toml equivale a arrancar con `:mouse on`.
     let mouse_start = crate::core::config::Config::get().mouse.enabled;
@@ -120,6 +132,8 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
         error: None,
         mouse: if mouse_start { Some(true) } else { None },
         mouse_on: mouse_start,
+        open_window: None,
+        open_window_dir: None,
     }));
 
     let mut reader = stream.try_clone()?;
@@ -137,6 +151,12 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
                 Ok(Response::SetMouse(on)) => {
                     st.mouse = Some(on);
                     st.mouse_on = on;
+                }
+                Ok(Response::OpenWindow(ws)) => {
+                    st.open_window = Some(ws);
+                }
+                Ok(Response::OpenWindowAt(dir)) => {
+                    st.open_window_dir = Some(dir);
                 }
                 Ok(Response::Bye) => {
                     st.quit = true;
@@ -169,6 +189,23 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
     result
 }
 
+/// Tamaño real de una celda en píxeles (TIOCGWINSZ); fallback 8x16.
+fn cell_px(cols: u16, rows: u16) -> (u16, u16) {
+    if cols == 0 || rows == 0 {
+        return (8, 16);
+    }
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_xpixel > 0 && ws.ws_ypixel > 0 {
+        (
+            (ws.ws_xpixel / cols).max(1),
+            (ws.ws_ypixel / rows).max(1),
+        )
+    } else {
+        (8, 16)
+    }
+}
+
 fn run_loop(
     terminal: &mut Terminal<ratatui::backend::CrosstermBackend<Stdout>>,
     stream: &mut UnixStream,
@@ -198,6 +235,32 @@ fn run_loop(
                         f.set_cursor_position(Position::new(x, y));
                     }
                 })?;
+            }
+        }
+
+        let open_window = shared.lock().unwrap().open_window.take();
+        if let Some(ws) = open_window {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe)
+                    .arg("--window")
+                    .env("MYSIS_START_WS", ws.to_string())
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            }
+        }
+        let open_window_dir = shared.lock().unwrap().open_window_dir.take();
+        if let Some(dir) = open_window_dir {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = Command::new(exe)
+                    .arg("--window")
+                    .arg(dir)
+                    .env_remove("MYSIS_START_WS")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
             }
         }
 

@@ -68,6 +68,9 @@ pub struct SavedBreakpoint {
 pub struct SessionFile {
     pub version: u32,
     pub cwd: String,
+    /// Nombre de la sesión (`:session name`).
+    #[serde(default)]
+    pub name: Option<String>,
     /// Historial de la consola (persistido entre sesiones).
     #[serde(default)]
     pub history: Vec<String>,
@@ -125,6 +128,7 @@ mod tests {
         SessionFile {
             version: 1,
             cwd: "/tmp/proyecto".into(),
+            name: Some("proyecto".into()),
             history: vec!["1 + 1".into()],
             breakpoints: vec![SavedBreakpoint {
                 path: "/tmp/proyecto/script.R".into(),

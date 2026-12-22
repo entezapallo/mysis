@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const PROTO_VERSION: u32 = 3;
+pub const PROTO_VERSION: u32 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mods {
@@ -146,6 +146,8 @@ pub struct Caps {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub cwd: String,
+    /// Nombre puesto con `:session name` (si hay).
+    pub name: Option<String>,
     pub clients: u32,
     pub workspaces: Vec<WorkspaceInfo>,
     pub kernel: String,
@@ -193,6 +195,10 @@ pub enum Request {
         force: bool,
     },
     List,
+    /// El cliente corre dentro de una ventana del modo `--window`.
+    SetWindow {
+        enabled: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +219,10 @@ pub enum Response {
     Bye,
     /// Activa o desactiva la captura de ratón en ese cliente.
     SetMouse(bool),
+    /// Abre una ventana nueva para el workspace indicado.
+    OpenWindow(u32),
+    /// Abre una ventana nueva en el directorio indicado.
+    OpenWindowAt(String),
 }
 
 pub fn write_msg<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<()> {
@@ -329,6 +339,7 @@ mod tests {
         };
         let info = SessionInfo {
             cwd: "/tmp".into(),
+            name: Some("proyecto".into()),
             clients: 1,
             workspaces: vec![WorkspaceInfo {
                 id: 1,

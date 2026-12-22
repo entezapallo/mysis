@@ -27,6 +27,11 @@ Navegación común: `j/k` o `↓/↑` mover, `g`/`G` primero/último.
 
 ## Plots
 
+Cabecera `◀ 3/7 · plot 12 · 640×400 ▶` (clickeable): posición, `id` correlativo de la
+sesión y resolución real pedida a R. El cliente informa `cell_px` (píxeles por celda) y
+R re-renderiza el plot a `celdas × cell_px` (con debounce al redimensionar). La pantalla
+TUI sigue mostrando halfblocks; el PNG guardado es el real.
+
 | Tecla | Acción |
 |---|---|
 | `n` / `→`, `p` / `←` | Siguiente / anterior |
@@ -44,7 +49,15 @@ Navegación común: `j/k` o `↓/↑` mover, `g`/`G` primero/último.
 
 ## Help
 
-`j/k`, `PageUp/PageDown`, `g/G`, `r` (recargar).
+`j/k`, `PageUp/PageDown`, `g/G`, `r` (recargar). Markdown inline renderizado
+(`**bold**`, `*itálica*`, `~~tachado~~`, `` `código` ``).
+
+| Tecla | Acción |
+|---|---|
+| `/` | Buscar (filtra líneas mientras escribes) |
+| `Enter` | Cierra la búsqueda |
+| `n` / `N` | Siguiente / anterior coincidencia |
+| `Esc` | Limpia la búsqueda |
 
 ## Packages
 

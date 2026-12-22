@@ -1,11 +1,11 @@
-//! Motor modal central: `Normal / Interact / Visual`; operator-pending es
+//! Motor modal central: `Normal / Insert / Visual`; operator-pending es
 //! transitorio dentro de Normal.
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
     Normal,
-    Interact,
+    Insert,
     Visual,
 }
 
@@ -46,19 +46,19 @@ impl Modal {
         self.count = None;
     }
 
-    pub fn enter_interact(&mut self) {
+    pub fn enter_insert(&mut self) {
         self.reset_pending();
-        self.mode = Mode::Interact;
+        self.mode = Mode::Insert;
     }
 
-    /// `Esc`: Interact/Visual vuelven a Normal. Devuelve true si cambió de modo.
+    /// `Esc`: Insert/Visual vuelven a Normal. Devuelve true si cambió de modo.
     pub fn escape(&mut self) -> bool {
         match self.mode {
             Mode::Normal => {
                 self.reset_pending();
                 false
             }
-            Mode::Interact | Mode::Visual => {
+            Mode::Insert | Mode::Visual => {
                 self.mode = Mode::Normal;
                 self.reset_pending();
                 true
@@ -105,8 +105,8 @@ mod tests {
     #[test]
     fn interact_roundtrip() {
         let mut m = Modal::new();
-        m.enter_interact();
-        assert_eq!(m.mode(), Mode::Interact);
+        m.enter_insert();
+        assert_eq!(m.mode(), Mode::Insert);
         assert!(m.escape());
         assert_eq!(m.mode(), Mode::Normal);
         assert!(!m.escape());

@@ -41,6 +41,8 @@ fn window_host_runs_the_tui() {
         &[],
         36,
         120,
+        0,
+        0,
     )
     .unwrap();
 

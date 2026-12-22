@@ -108,7 +108,12 @@ impl KernelHandle {
     }
 }
 
-/// Resuelve el binario de Ark: `$MYSIS_ARK`, `./ark`, `vendor/ark`, `PATH`.
+/// Ruta de Ark fijada al compilar: `MYSIS_ARK=/ruta/ark cargo build`.
+const ARK_BUILTIN: Option<&str> = option_env!("MYSIS_ARK");
+
+/// Resuelve el binario de Ark. Precedencia: `$MYSIS_ARK` en runtime, `ark`
+/// de `config.toml`, la ruta embebida al compilar, `./ark` del cwd, `ark`
+/// junto al binario de mysis, `vendor/ark` y `PATH`.
 pub fn ark_binary(cwd: &Path) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("MYSIS_ARK") {
         let p = PathBuf::from(p);
@@ -121,9 +126,24 @@ pub fn ark_binary(cwd: &Path) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
+    if let Some(p) = ARK_BUILTIN {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     let local = cwd.join("ark");
     if local.is_file() {
         return Some(local);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [dir.join("ark"), dir.join("../ark")] {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
     }
     if let Some(root) = std::env::var_os("MYSIS_ROOT") {
         let p = PathBuf::from(root).join("ark");
@@ -154,7 +174,7 @@ pub fn spawn_kernel(
     events: mpsc::Sender<KernelEvent>,
 ) -> Result<KernelHandle> {
     let ark = ark_binary(cwd).ok_or_else(|| {
-        anyhow!("ark no encontrado. Instalá Ark o seteá MYSIS_ARK=/ruta/a/ark")
+        anyhow!("ark no encontrado. Instalá Ark, configurá 'ark' en config.toml o seteá MYSIS_ARK=/ruta/ark")
     })?;
     let (tx, rx) = tokio_mpsc::unbounded_channel();
     let cwd = cwd.to_path_buf();

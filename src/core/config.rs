@@ -8,7 +8,7 @@
 //! Las variables de entorno concretas (`MYSIS_ARK`, `MYSIS_RSCRIPT`, `SHELL`)
 //! siguen ganando sobre el archivo. Lo cargado se cachea en un `OnceLock`.
 
-use std::{env, fs, path::PathBuf, sync::OnceLock};
+use std::{collections::BTreeMap, env, fs, path::PathBuf, sync::OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -24,6 +24,22 @@ pub struct Config {
     pub mouse: MouseConfig,
     pub window: WindowConfig,
     pub editor: EditorConfig,
+    pub ui: UiConfig,
+    /// Alias iniciales (los de `commands.toml` mandan).
+    pub aliases: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Muestra la barra de herramientas.
+    pub toolbar: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self { toolbar: true }
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

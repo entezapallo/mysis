@@ -189,16 +189,16 @@ pub fn cmd(stream: &mut UnixStream, text: &str) {
 }
 
 pub fn patch_text(p: &FramePatch) -> String {
+    // Varios runs por fila (por estilos): se concatenan sin separadores.
     let mut rows: Vec<String> = vec![String::new(); p.height as usize];
     for run in &p.runs {
         if let Some(row) = rows.get_mut(run.y as usize) {
             for cell in &run.cells {
                 row.push_str(&cell.symbol);
             }
-            row.push('\n');
         }
     }
-    rows.concat()
+    rows.join("\n")
 }
 
 /// Lee patches hasta encontrar `needle` (o vencer el deadline).
@@ -220,6 +220,7 @@ pub fn read_until_patch(
     stream
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
+
     while Instant::now() < deadline {
         match read_msg::<_, Response>(stream) {
             Ok(Response::Patch(p)) => {
@@ -227,6 +228,7 @@ pub fn read_until_patch(
                 if pred(&text) {
                     return Some(text);
                 }
+
             }
             Ok(Response::Bye) => return None,
             Ok(_) => {}

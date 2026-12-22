@@ -258,8 +258,8 @@ fn mouse_click_moves_editor_cursor() {
     assert!(t.wait_for("scratch.R 3:", TIMEOUT), "texto:\n{}", t.contents());
 
     // Click izquierdo (SGR) en la primera línea del editor.
-    t.send(b"\x1b[<0;10;3M");
-    t.send(b"\x1b[<0;10;3m");
+    t.send(b"\x1b[<0;10;4M");
+    t.send(b"\x1b[<0;10;4m");
     assert!(
         t.wait_for("scratch.R 1:", TIMEOUT),
         "el click no movió el cursor:\n{}",

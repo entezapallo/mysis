@@ -10,7 +10,7 @@
 | `Ctrl+F` | Buscar |
 | `F1` | Ayuda R del símbolo bajo el cursor |
 | `F2` | Completion LSP |
-| `Esc` (en Interact) | Volver a Normal |
+| `Esc` (en Insert) | Volver a Normal |
 
 ## Modo Normal
 
@@ -20,7 +20,7 @@
 | `0` / `Home`, `$` / `End` | Inicio / fin de línea |
 | `gg`, `G` | Inicio / fin del archivo |
 | `w`, `b`, `e` | Siguiente / anterior / fin de palabra |
-| `i`, `a`, `I`, `A` | Insertar / después / inicio / final |
+| `i` o `Insert`, `a`, `I`, `A` | Insertar / después / inicio / final |
 | `o`, `O` | Línea nueva abajo / arriba |
 | `v`, `V`, `Ctrl+A` | Visual por carácter / línea / todo |
 | `d`, `y`, `c` + `d/y/c` | Borrar / copiar / cambiar línea |

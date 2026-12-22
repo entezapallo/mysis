@@ -53,10 +53,11 @@ en el workspace \fIWS\fR y abriendo \fIFILE\fR.
 Asegura la sesión y abre una ventana nueva del emulador.
 .TP
 .B \-\-window [\fIDIR\fR]
-Abre la TUI en su propia ventana (eframe/egui) con un PTY embebido.
+Abre la TUI en su propia ventana (eframe/egui) con un PTY embebido. El proceso se
+desprende de la terminal (con \fBMYSIS_WINDOW_FOREGROUND=1\fR queda en primer plano).
 .TP
 .B ls [\-\-json]
-Lista las sesiones vivas.
+Lista las sesiones vivas (nombre, cwd, estado, clientes y workspaces).
 .TP
 .B kill [\fIDIR\fR] [\-\-force]
 Apaga la sesión de \fIDIR\fR. \fB\-\-force\fR la apaga aunque haya clientes.
@@ -120,6 +121,9 @@ Configuración de usuario (ark, shell, ventana, ratón).
 .TP
 .I ~/.config/mysis/theme.toml
 Tema de colores.
+.TP
+.I ~/.local/mysis/commands.toml
+Alias y layouts guardados con `:add` y `:layout save`.
 .SH EXAMPLES
 .nf
 mysis                       # TUI en el directorio actual

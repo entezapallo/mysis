@@ -24,6 +24,10 @@ pub struct PlotStore {
     pub zoom: bool,
     next_id: u64,
     cache: Option<(u64, u16, u16, Vec<Line<'static>>)>,
+    /// Última resolución real pedida a R (px).
+    pub target: Option<(u32, u32)>,
+    /// Resolución nueva esperando el debounce: (desde, tamaño).
+    pending_target: Option<(std::time::Instant, (u32, u32))>,
 }
 
 impl PlotStore {
@@ -95,6 +99,86 @@ impl PlotStore {
         self.items.clear();
         self.active = 0;
         self.cache = None;
+    }
+
+    /// Registra la resolución real del pane; si cambió, arma el debounce.
+    pub fn set_target(&mut self, target: (u32, u32)) {
+        if target.0 == 0 || target.1 == 0 || self.target == Some(target) {
+            return;
+        }
+        self.target = Some(target);
+        self.pending_target = Some((std::time::Instant::now(), target));
+    }
+
+    /// Si el target lleva `delay` estable, devuelve (plot presente, tamaño).
+    pub fn take_rerender(
+        &mut self,
+        now: std::time::Instant,
+        delay: std::time::Duration,
+    ) -> Option<(u64, (u32, u32))> {
+        let (since, target) = self.pending_target?;
+        if now.duration_since(since) < delay {
+            return None;
+        }
+        self.pending_target = None;
+        self.active_id().map(|id| (id, target))
+    }
+
+    /// Reemplaza el PNG de un plot (re-render a otra resolución).
+    pub fn replace_png(&mut self, id: u64, png: Vec<u8>) {
+        if let Some(item) = self.items.iter_mut().find(|i| i.id == id) {
+            item.png = png;
+            self.cache = None;
+        }
+    }
+
+    /// Id del plot presente.
+    pub fn active_id(&self) -> Option<u64> {
+        self.items.get(self.active).map(|i| i.id)
+    }
+
+    /// Selecciona por correlativo de sesión.
+    pub fn goto_id(&mut self, id: u64) -> bool {
+        match self.items.iter().position(|i| i.id == id) {
+            Some(idx) => {
+                self.active = idx;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Exporta un plot (por id, o el presente) a `target`. Si no hay
+    /// extensión usa `.png` (o `.svg` si el plot sólo tiene SVG).
+    pub fn export_to(
+        &self,
+        id: Option<u64>,
+        target: &Path,
+    ) -> std::io::Result<Option<std::path::PathBuf>> {
+        let item = match id {
+            Some(id) => self.items.iter().find(|i| i.id == id),
+            None => self.items.get(self.active),
+        };
+        let Some(item) = item else {
+            return Ok(None);
+        };
+        let mut path = target.to_path_buf();
+        if path.extension().is_none() {
+            let ext = if !item.png.is_empty() { "png" } else { "svg" };
+            path.set_extension(ext);
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if !item.png.is_empty() {
+            std::fs::write(&path, &item.png)?;
+            return Ok(Some(path));
+        }
+        if let Some(svg) = &item.svg {
+            std::fs::write(&path, svg)?;
+            return Ok(Some(path));
+        }
+        Ok(None)
     }
 
     pub fn export_active(&self, dir: &Path) -> std::io::Result<Option<std::path::PathBuf>> {
@@ -170,7 +254,7 @@ pub fn render_halfblocks(img: &DynamicImage, cols: u16, rows: u16) -> Vec<Line<'
     }
     let w = cols as u32;
     let h = rows as u32 * 2;
-    let resized = img.resize_exact(w, h, FilterType::Triangle);
+    let resized = img.resize_exact(w, h, FilterType::Lanczos3);
     let (rw, rh) = resized.dimensions();
     let mut lines = Vec::with_capacity(rows as usize);
     for y in 0..rh / 2 {
@@ -202,6 +286,50 @@ mod tests {
         // Sin padding puede no ser múltiplo de 4.
         let decoded = decode_png(&encoded).unwrap();
         assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn target_debounces_and_replaces_png() {
+        use std::time::{Duration, Instant};
+        let mut store = PlotStore::new();
+        store.add_png(b"PNG1".to_vec());
+        let id = store.active_id().unwrap();
+        let t0 = Instant::now();
+        store.set_target((100, 50));
+        assert!(store.take_rerender(t0, Duration::from_millis(250)).is_none());
+        let got = store.take_rerender(t0 + Duration::from_millis(300), Duration::from_millis(250));
+        assert_eq!(got, Some((id, (100, 50))));
+        // Sin target nuevo no vuelve a pedir.
+        assert!(
+            store
+                .take_rerender(t0 + Duration::from_millis(400), Duration::from_millis(250))
+                .is_none()
+        );
+        store.replace_png(id, b"PNG2".to_vec());
+        assert_eq!(store.items[0].png, b"PNG2");
+    }
+
+    #[test]
+    fn goto_and_export_by_id() {
+        let dir = std::env::temp_dir().join(format!("mysis-plot-export-{}", std::process::id()));
+        let mut png = Vec::new();
+        {
+            let mut img = RgbImage::new(2, 2);
+            img.put_pixel(0, 0, Rgb([1, 2, 3]));
+            img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        }
+        let mut store = PlotStore::new();
+        store.add_png(png.clone());
+        store.add_png(png);
+        assert_eq!(store.active_id(), Some(2));
+        assert!(store.goto_id(1));
+        assert_eq!(store.active_id(), Some(1));
+        assert!(!store.goto_id(99));
+        let target = dir.join("mi-plot");
+        let out = store.export_to(Some(1), &target).unwrap().unwrap();
+        assert_eq!(out, dir.join("mi-plot.png"));
+        assert!(out.exists());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

@@ -143,7 +143,7 @@ fn ark_lsp_hovers_symbol() {
     for ch in ['m', 'e', 'a', 'n'] {
         send(&mut c, Request::Input(common::key(KeyCode::Char(ch))));
     }
-    // Interact -> Normal, luego K (hover).
+    // Insert -> Normal, luego K (hover).
     send(&mut c, Request::Input(common::key(KeyCode::Esc)));
     send(&mut c, Request::Input(common::key(KeyCode::Char('K'))));
     assert!(
@@ -200,6 +200,7 @@ fn ark_browser_prompt_accepts_commands() {
     );
     // Foco a la consola (`:console`) y responder `c` (continuar).
     common::cmd(&mut c, "console");
+    send(&mut c, Request::Input(common::key(KeyCode::Char('i'))));
     send(&mut c, Request::Input(common::key(KeyCode::Char('c'))));
     send(&mut c, Request::Input(common::key(KeyCode::Enter)));
     assert!(
@@ -244,6 +245,7 @@ fn ark_help_opens_for_topic() {
     );
     // Foco a la consola y escribir ?mean.
     common::cmd(&mut c, "console");
+    send(&mut c, Request::Input(common::key(KeyCode::Char('i'))));
     for ch in "?mean".chars() {
         send(&mut c, Request::Input(common::key(KeyCode::Char(ch))));
     }

@@ -30,6 +30,13 @@ height = 760
 
 [editor]
 tab_width = 2                  # espacios que inserta Tab en la consola
+
+[ui]
+toolbar = true                 # barra de herramientas clickeable
+
+[aliases]
+dbg = "debug"                  # luego :dbg ejecuta :debug
+rr = "w"
 ```
 
 ## Claves
@@ -45,6 +52,8 @@ tab_width = 2                  # espacios que inserta Tab en la consola
 | `window.width` | float | `1180` | Ancho inicial de la ventana |
 | `window.height` | float | `760` | Alto inicial |
 | `editor.tab_width` | int | `2` | Espacios de Tab en la consola |
+| `ui.toolbar` | bool | `true` | Barra de herramientas |
+| `aliases` | tabla | — | Alias iniciales (`[aliases]`) |
 
 ## Tema de colores (`theme.toml`)
 
@@ -91,6 +100,19 @@ editor_selection = "#3a5a8a"
 | `prompt` | `lightgreen` | Prompt de la consola R |
 | `editor_cursor` / `editor_selection` | `default` / `darkgray` | Cursor y selección del editor |
 
+## Alias y layouts de usuario
+
+Se guardan en `$MYSIS_STATE_DIR/commands.toml` (escrito por la app):
+
+- `:add <nombre> <comando...>` define un alias; `:del <nombre>` lo borra y
+  `:aliases` los lista. Si escribes `:<nombre>`, se expande el comando guardado
+  (con tus argumentos al final). Límite de 5 niveles de recursión.
+- `:layout` lista, `:layout save <nombre>` guarda el workspace actual
+  (panes, vistas, disposición y pane activo), `:layout <nombre>` lo aplica al
+  workspace actual y `:layout delete <nombre>` lo borra.
+- Los `[aliases]` de `config.toml` son valores iniciales: si el alias ya existe
+  en `commands.toml`, gana el guardado.
+
 ## Variables de entorno
 
 Ganan sobre el archivo de configuración:
@@ -99,10 +121,11 @@ Ganan sobre el archivo de configuración:
 |---|---|
 | `MYSIS_CONFIG` | Ruta alternativa del `config.toml` |
 | `MYSIS_STATE_DIR` | Raíz del estado (default `~/.local/mysis`) |
-| `MYSIS_ARK` | Binario de Ark |
+| `MYSIS_ARK` | Binario de Ark (también se puede fijar al compilar: `MYSIS_ARK=/ruta/ark cargo build`) |
 | `MYSIS_RSCRIPT` | Intérprete de jobs |
 | `MYSIS_WINDOW_LIGATURES=0` | Apaga ligaduras en `--window` |
 | `MYSIS_THEME` | Ruta alternativa del `theme.toml` |
+| `MYSIS_WINDOW_FOREGROUND=1` | No desprende la ventana de `--window` (debug) |
 
 Las variables internas `MYSIS_WINDOW` y `MYSIS_START_WS` las usa el modo
 ventana para abrir una ventana nueva en un workspace (`:ws new`).

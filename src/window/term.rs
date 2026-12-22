@@ -19,6 +19,8 @@ pub struct TerminalHost {
     parser: Arc<Mutex<Parser>>,
     rows: u16,
     cols: u16,
+    pixel_width: u16,
+    pixel_height: u16,
 }
 
 impl TerminalHost {
@@ -30,13 +32,15 @@ impl TerminalHost {
         args: &[String],
         rows: u16,
         cols: u16,
+        pixel_width: u16,
+        pixel_height: u16,
     ) -> Result<Self> {
         let pair = native_pty_system()
             .openpty(PtySize {
                 rows,
                 cols,
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .context("openpty")?;
         let mut cmd = CommandBuilder::new(exe);
@@ -73,6 +77,8 @@ impl TerminalHost {
             parser,
             rows,
             cols,
+            pixel_width,
+            pixel_height,
         })
     }
 
@@ -81,18 +87,22 @@ impl TerminalHost {
         let _ = self.writer.flush();
     }
 
-    pub fn resize(&mut self, rows: u16, cols: u16) {
-        if (rows, cols) == (self.rows, self.cols) {
+    pub fn resize(&mut self, rows: u16, cols: u16, pixel_width: u16, pixel_height: u16) {
+        if (rows, cols) == (self.rows, self.cols)
+            && (pixel_width, pixel_height) == (self.pixel_width, self.pixel_height)
+        {
             return;
         }
         self.rows = rows;
         self.cols = cols;
+        self.pixel_width = pixel_width;
+        self.pixel_height = pixel_height;
         self.parser.lock().unwrap().screen_mut().set_size(rows, cols);
         let _ = self.master.resize(PtySize {
             rows,
             cols,
-            pixel_width: 0,
-            pixel_height: 0,
+            pixel_width,
+            pixel_height,
         });
     }
 

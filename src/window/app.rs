@@ -23,6 +23,8 @@ pub struct WindowApp {
     last_cell: Option<(u16, u16)>,
     /// Ligaduras de Fira Code (por defecto sí; `MYSIS_WINDOW_LIGATURES=0` las apaga).
     ligatures: bool,
+    /// Tamaño de fuente de `config.toml`, para `Ctrl+0`.
+    base_font_size: f32,
 }
 
 impl WindowApp {
@@ -47,7 +49,10 @@ impl WindowApp {
         cc.egui_ctx.set_fonts(fonts);
 
         let cfg = crate::core::config::Config::get();
-        let font = FontId::monospace(cfg.window.font_size.max(6.0));
+        // El zoom lo maneja el host (Ctrl+plus/minus/0), no egui.
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
+        let base_font_size = cfg.window.font_size.max(6.0);
+        let font = FontId::monospace(base_font_size);
 
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("mysis"));
@@ -62,7 +67,7 @@ impl WindowApp {
         }
         let rows = 36;
         let cols = 120;
-        let term = TerminalHost::spawn(&exe, &cwd, &envs, &args, rows, cols)
+        let term = TerminalHost::spawn(&exe, &cwd, &envs, &args, rows, cols, 0, 0)
             .expect("no pude lanzar la TUI dentro de la ventana");
 
         Self {
@@ -79,6 +84,7 @@ impl WindowApp {
             ligatures: std::env::var("MYSIS_WINDOW_LIGATURES")
                 .map(|v| v != "0")
                 .unwrap_or(cfg.window.ligatures),
+            base_font_size,
         }
     }
 
@@ -106,6 +112,23 @@ impl WindowApp {
                     ..
                 } => {
                     mods = modifiers;
+                    if modifiers.ctrl {
+                        match key {
+                            Key::Plus | Key::Equals => {
+                                self.zoom(1.0);
+                                continue;
+                            }
+                            Key::Minus => {
+                                self.zoom(-1.0);
+                                continue;
+                            }
+                            Key::Num0 => {
+                                self.zoom(0.0);
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     if let Some(bytes) = encode_key(key, modifiers) {
                         self.term.write(&bytes);
                     }
@@ -166,6 +189,16 @@ impl WindowApp {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// `delta` en puntos; `0.0` vuelve al tamaño de config.
+    fn zoom(&mut self, delta: f32) {
+        let size = zoomed(self.font.size, delta, self.base_font_size);
+        if (size - self.font.size).abs() > f32::EPSILON {
+            self.font = FontId::monospace(size);
+            // Se remedirá en el próximo frame y el PTY se re-resiza.
+            self.cell = Vec2::ZERO;
         }
     }
 
@@ -300,6 +333,7 @@ fn paint_text(
 
 impl eframe::App for WindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.handle_input(ctx);
         if self.cell.x <= 1.0 {
             let font = self.font.clone();
             let (w, h) = ctx.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));
@@ -308,9 +342,15 @@ impl eframe::App for WindowApp {
         let avail = ctx.available_rect();
         let rows = ((avail.height() / self.cell.y).floor() as u16).max(8);
         let cols = ((avail.width() / self.cell.x).floor() as u16).max(20);
+        // Tamaño real en píxeles: celdas × métrica de celda × densidad.
+        let ppp = ctx.pixels_per_point();
+        let pixel_w = (cols as f32 * self.cell.x * ppp).min(u16::MAX as f32) as u16;
+        let pixel_h = (rows as f32 * self.cell.y * ppp).min(u16::MAX as f32) as u16;
         if (rows, cols) != self.last_size {
-            self.term.resize(rows, cols);
+            self.term.resize(rows, cols, pixel_w, pixel_h);
             self.last_size = (rows, cols);
+        } else {
+            self.term.resize(rows, cols, pixel_w, pixel_h);
         }
 
         if self.term.exited() {
@@ -318,8 +358,6 @@ impl eframe::App for WindowApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
-
-        self.handle_input(ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
@@ -412,6 +450,15 @@ fn ansi(i: u8) -> Color32 {
     }
     let v = 8 + (i - 232) * 10;
     Color32::from_rgb(v, v, v)
+}
+
+/// Nuevo tamaño de fuente con clamp; `delta == 0` vuelve a `base`.
+fn zoomed(current: f32, delta: f32, base: f32) -> f32 {
+    if delta == 0.0 {
+        base.clamp(6.0, 48.0)
+    } else {
+        (current + delta).clamp(6.0, 48.0)
+    }
 }
 
 fn mouse_seq(button: u8, x: u16, y: u16, press: bool) -> Vec<u8> {
@@ -558,4 +605,17 @@ fn ctrl_byte(c: &str) -> u8 {
 #[allow(dead_code)]
 fn screen_text(screen: &Screen) -> String {
     screen.contents()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_clamps_and_resets() {
+        assert_eq!(zoomed(15.0, 1.0, 15.0), 16.0);
+        assert_eq!(zoomed(6.0, -1.0, 15.0), 6.0);
+        assert_eq!(zoomed(48.0, 1.0, 15.0), 48.0);
+        assert_eq!(zoomed(20.0, 0.0, 15.0), 15.0);
+    }
 }

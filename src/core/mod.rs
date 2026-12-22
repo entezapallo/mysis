@@ -1,5 +1,6 @@
 pub mod ansi;
 pub mod autosave;
+pub mod commands;
 pub mod config;
 pub mod dap;
 pub mod editor;

@@ -15,7 +15,8 @@ Se abre con `:` y reemplaza la barra de estado mientras está activa.
 
 | Área | Comando | Qué hace |
 |---|---|---|
-| Archivo | `:w` | Guardar |
+| Archivo | `:enew` | Editor scratch nuevo (`scratch-N.R`) |
+| | `:w` | Guardar |
 | | `:wa` | Guardar todo |
 | | `:q` | Cerrar la vista activa |
 | | `:q!` `:qa` `:qa!` | Salir de la app (detach) |
@@ -24,6 +25,11 @@ Se abre con `:` y reemplaza la barra de estado mientras está activa.
 | Layout | `:sp` | Split horizontal |
 | | `:vsp` | Split vertical |
 | | `:only` | Dejar solo el pane enfocado |
+| | `:layout` | Listar layouts guardados |
+| | `:layout save <n>` | Guardar el workspace actual como layout |
+| | `:layout <n>` | Aplicar un layout al workspace actual |
+| | `:layout delete <n>` | Borrar un layout |
+| | `:toolbar on\|off` | Mostrar/ocultar la barra de herramientas |
 | Kernel | `:restart` | Reiniciar Ark |
 | | `:interrupt` | Interrumpir la ejecución |
 | | `:clear` | Limpiar la consola |
@@ -51,6 +57,20 @@ Se abre con `:` y reemplaza la barra de estado mientras está activa.
 | | `:stepout` | Salir |
 | | `:stop` | Desconectar el DAP |
 | | `:browser` | Ejecutar `browser()` |
+| Sesión | `:session name <n>` / `:name <n>` | Nombrar la sesión (se ve en `mysis ls`) |
+| Edición | `:undo` `:redo` | Deshacer / rehacer |
+| | `:find` | Buscar en el editor |
+| | `:paste` | Pegar el registro interno |
+| Código | `:run` `:source` | Correr línea/selección o archivo/chunk |
+| Plots | `:plot next\|prev` | Siguiente / anterior plot |
+| | `:plot goto <id>` | Ir al plot por correlativo |
+| | `:plot save <nombre> [id]` | Guardar el plot presente (o el id) |
+| | `:plot list` | Listar ids de la sesión |
+| | `:clearplots` | Limpiar todos los plots |
+| Proyecto | `:newproject <ruta> [empty\|r-package\|quarto\|shiny] [--no-git]` | Crear proyecto con template y `git init` |
+| Alias | `:add <n> <cmd>` | Definir alias |
+| | `:del <n>` | Borrar alias |
+| | `:aliases` | Listar alias |
 | Sesión | `:detach` | Salir del cliente (la sesión sigue) |
 | | `:keys` | Cheatsheet de atajos |
 | | `:mouse on` / `:mouse off` | Activar/desactivar el ratón (apagado por defecto) |

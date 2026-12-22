@@ -4,7 +4,7 @@ Se evalúan antes que las teclas de la vista enfocada.
 
 | Tecla | Acción |
 |---|---|
-| `:` | Abre la consola de comandos (salvo en contextos de texto: editor en Interact, consola R, terminal interactiva, input de instalación de paquetes, búsqueda) |
+| `:` | Abre la consola de comandos (salvo en contextos de texto: editor en Insert, consola R, terminal interactiva, input de instalación de paquetes, búsqueda) |
 | `Alt+←↑→↓` | Mueve el foco entre paneles |
 | `Alt+Supr` y luego `←/→` | Vista anterior/siguiente del panel |
 | `Alt+Supr` y luego `↑/↓` | Primera/última vista del panel |

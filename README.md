@@ -14,8 +14,10 @@ para R. Corre en cualquier terminal moderno, o en su propia ventana.
 - **Vistas**: Environment, Files, Plots, History, Help, Packages (con instalación
   desde CRAN), Viewer (Markdown/Rmd), DataViewer, Graveyard, Diagnostics, Jobs,
   Debug, Terminal embebida.
-- **Workspaces**: varios layouts por sesión, configurables con `:sp`/`:vsp`/`:only`
-  y persistidos.
+- **Workspaces**: varios layouts por sesión, configurables con `:sp`/`:vsp`/`:only`,
+  guardables con nombre (`:layout save`) y persistidos.
+- **Alias de comandos** (`:add`/`:del`) y **barra de herramientas** clickeable
+  (`:toolbar on|off`).
 - **Multi-cliente**: varias ventanas/terminales sobre la misma sesión, con Ark y
   buffers compartidos.
 - **Jobs** en background con `Rscript` y su vista con salida.

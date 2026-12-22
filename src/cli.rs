@@ -239,8 +239,9 @@ pub fn run_ls(json: bool) -> Result<()> {
                 .map(|w| format!("{{\"id\":{},\"name\":{}}}", w.id, json_str(&w.name)))
                 .collect();
             println!(
-                "  {{\"cwd\":{},\"clients\":{},\"attached\":{},\"kernel\":{},\"busy\":{},\"plots\":{},\"env_rows\":{},\"diagnostics\":{},\"workspaces\":[{}]}}{}",
+                "  {{\"cwd\":{},\"name\":{},\"clients\":{},\"attached\":{},\"kernel\":{},\"busy\":{},\"plots\":{},\"env_rows\":{},\"diagnostics\":{},\"workspaces\":[{}]}}{}",
                 json_str(&s.cwd),
+                s.name.as_deref().map(json_str).unwrap_or_else(|| "null".into()),
                 s.clients,
                 s.clients > 0,
                 json_str(&s.kernel),
@@ -256,9 +257,13 @@ pub fn run_ls(json: bool) -> Result<()> {
         return Ok(());
     }
 
-    println!("{:<44} {:<10} {:>7}  {}", "CWD", "STATE", "CLIENTS", "WORKSPACES");
+    println!(
+        "{:<20} {:<44} {:<10} {:>7}  {}",
+        "NAME", "CWD", "STATE", "CLIENTS", "WORKSPACES"
+    );
     for s in &sessions {
         let state = if s.clients > 0 { "attached" } else { "detached" };
+        let name = s.name.as_deref().unwrap_or("-");
         let ws = s
             .workspaces
             .iter()
@@ -266,8 +271,8 @@ pub fn run_ls(json: bool) -> Result<()> {
             .collect::<Vec<_>>()
             .join(", ");
         println!(
-            "{:<44} {:<10} {:>7}  {:<12} {}",
-            s.cwd, state, s.clients, s.kernel, ws
+            "{:<20} {:<44} {:<10} {:>7}  {:<12} {}",
+            name, s.cwd, state, s.clients, s.kernel, ws
         );
     }
     Ok(())
