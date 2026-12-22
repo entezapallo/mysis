@@ -1,4 +1,4 @@
-# Mysis
+# Mysis <img src="docs/.media/logo.png" align="right" height="300" />
 
 Clon TUI de RStudio clásico en Rust, con kernel [Ark](https://github.com/posit-dev/ark)
 para R. Corre en cualquier terminal moderno, o en su propia ventana.
