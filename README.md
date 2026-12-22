@@ -3,8 +3,6 @@
 Clon TUI de RStudio clásico en Rust, con kernel [Ark](https://github.com/posit-dev/ark)
 para R. Corre en cualquier terminal moderno, o en su propia ventana.
 
-![Mysis](mysis.png)
-
 ## Qué incluye
 
 - **Editor** con rat-text: modos Normal/Interact/Visual, búsqueda, multi-vista del
