@@ -77,6 +77,14 @@ pub struct Theme {
     pub prompt: ThemeColor,
     pub editor_cursor: ThemeColor,
     pub editor_selection: ThemeColor,
+    /// Coloreo de código R.
+    pub string: ThemeColor,
+    pub number: ThemeColor,
+    pub constant: ThemeColor,
+    pub keyword: ThemeColor,
+    pub comment: ThemeColor,
+    pub date: ThemeColor,
+    pub na: ThemeColor,
 }
 
 impl Default for Theme {
@@ -100,6 +108,13 @@ impl Default for Theme {
             prompt: c("lightgreen"),
             editor_cursor: c("reset"),
             editor_selection: c("darkgray"),
+            string: c("lightgreen"),
+            number: c("lightcyan"),
+            constant: c("lightmagenta"),
+            keyword: c("yellow"),
+            comment: c("darkgray"),
+            date: c("lightmagenta"),
+            na: c("darkgray"),
         }
     }
 }

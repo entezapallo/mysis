@@ -8,13 +8,23 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use crate::core::{ansi::AnsiState, theme::Theme};
+use crate::core::{ansi::AnsiState, r_color, theme::Theme};
 
 const MAX_LINES: usize = 5000;
+
+/// Popup de completion de la consola.
+pub struct Completion {
+    /// Inicio (bytes) del token a reemplazar.
+    pub start: usize,
+    pub items: Vec<String>,
+    pub selected: usize,
+}
 const MAX_HISTORY: usize = 500;
 
 pub struct ConsoleState {
     pub lines: Vec<Line<'static>>,
+    /// Popup de sugerencias (Tab).
+    pub completion: Option<Completion>,
     pub input: String,
     /// Offset en bytes dentro de `input`.
     pub input_cursor: usize,
@@ -31,6 +41,7 @@ impl Default for ConsoleState {
     fn default() -> Self {
         Self {
             lines: Vec::new(),
+            completion: None,
             input: String::new(),
             input_cursor: 0,
             history: Vec::new(),
@@ -88,7 +99,25 @@ impl ConsoleState {
         } else {
             &mut self.ansi_out
         };
-        ansi.feed(text, &mut self.pending, &mut self.lines);
+        let mut new_lines = Vec::new();
+        ansi.feed(text, &mut self.pending, &mut new_lines);
+        let theme = Theme::get();
+        for line in new_lines {
+            // Solo se colorea texto plano: lo que ya trae ANSI de Ark manda.
+            if r_color::is_plain(&line) {
+                let plain = r_color::line_text(&line);
+                if stderr && plain.trim_start().starts_with("Warning") {
+                    self.lines.push(Line::from(Span::styled(
+                        plain,
+                        Style::default().fg(theme.warning.0),
+                    )));
+                } else {
+                    self.lines.push(r_color::colorize_line(&plain, theme));
+                }
+            } else {
+                self.lines.push(line);
+            }
+        }
         self.cap();
     }
 
@@ -113,6 +142,76 @@ impl ConsoleState {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.pending.clear();
+    }
+
+    /// Inicio del token bajo el cursor (identificadores, `.`, `_`, `:`).
+    pub fn token_start(&self) -> usize {
+        let mut start = self.input_cursor.min(self.input.len());
+        while start > 0 {
+            let c = self.input[..start].chars().next_back().unwrap();
+            if c.is_alphanumeric() || matches!(c, '.' | '_' | ':') {
+                start -= c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        start
+    }
+
+    /// Abre la lista filtrada por el prefijo; con un único candidato lo
+    /// inserta directo. Devuelve true si consumió el Tab (popup o inserción).
+    pub fn open_completion(&mut self, candidates: Vec<String>) -> bool {
+        let start = self.token_start();
+        let prefix = self.input[start..self.input_cursor.min(self.input.len())].to_lowercase();
+        let mut items: Vec<String> = Vec::new();
+        for c in candidates {
+            if c.to_lowercase().starts_with(&prefix) && !items.contains(&c) {
+                items.push(c);
+            }
+        }
+        match items.len() {
+            0 => {
+                self.completion = None;
+                false
+            }
+            1 => {
+                self.apply_completion(start, &items[0]);
+                self.completion = None;
+                true
+            }
+            _ => {
+                self.completion = Some(Completion {
+                    start,
+                    items,
+                    selected: 0,
+                });
+                true
+            }
+        }
+    }
+
+    fn apply_completion(&mut self, start: usize, item: &str) {
+        let end = self.input_cursor.min(self.input.len());
+        self.input.replace_range(start..end, item);
+        self.input_cursor = start + item.len();
+    }
+
+    pub fn completion_cycle(&mut self, dir: i32) {
+        if let Some(c) = &mut self.completion {
+            let n = c.items.len() as i32;
+            c.selected = (c.selected as i32 + dir).rem_euclid(n) as usize;
+        }
+    }
+
+    pub fn completion_accept(&mut self) {
+        if let Some(c) = self.completion.take() {
+            let item = c.items.get(c.selected).cloned().unwrap_or_default();
+            self.apply_completion(c.start, &item);
+        }
+    }
+
+    pub fn completion_close(&mut self) {
+        self.completion = None;
     }
 
     pub fn insert_char(&mut self, c: char) {
@@ -203,6 +302,15 @@ impl ConsoleState {
         std::mem::take(&mut self.input)
     }
 
+    /// Línea parcial en curso (si hay), como texto plano.
+    pub fn pending_line(&self) -> Option<String> {
+        if self.pending.is_empty() {
+            None
+        } else {
+            Some(self.pending.iter().map(|s| s.content.as_ref()).collect())
+        }
+    }
+
     pub fn prompt(&self) -> &str {
         self.input_request.as_deref().unwrap_or("> ")
     }
@@ -225,7 +333,30 @@ impl ConsoleState {
                 .fg(Theme::get().prompt.0)
                 .add_modifier(Modifier::BOLD),
         )];
-        input_spans.push(Span::raw(self.input.clone()));
+        input_spans.extend(r_color::colorize_line(&self.input, Theme::get()).spans);
+        if let Some(comp) = &self.completion {
+            const MAX: usize = 8;
+            let start = comp.selected.saturating_sub(MAX - 1);
+            let popup: Vec<Line> = comp
+                .items
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(MAX)
+                .map(|(i, item)| {
+                    let style = if i == comp.selected {
+                        Style::default()
+                            .fg(Color::Black)
+                            .bg(Theme::get().accent.0)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                    };
+                    Line::from(Span::styled(format!(" {item} "), style))
+                })
+                .collect();
+            all.extend(popup);
+        }
         all.push(Line::from(input_spans));
 
         let height = area.height as usize;
@@ -247,6 +378,35 @@ impl ConsoleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_filters_cycles_and_accepts() {
+        let mut c = ConsoleState::new();
+        c.insert_str("pri");
+        assert!(c.open_completion(vec![
+            "print".into(),
+            "printf".into(),
+            "mean".into(),
+        ]));
+        assert_eq!(c.completion.as_ref().unwrap().items, vec!["print", "printf"]);
+        c.completion_cycle(1);
+        assert_eq!(c.completion.as_ref().unwrap().selected, 1);
+        c.completion_cycle(1);
+        assert_eq!(c.completion.as_ref().unwrap().selected, 0);
+        c.completion_accept();
+        assert_eq!(c.input, "print");
+        assert!(c.completion.is_none());
+
+        // Un único candidato se inserta directo.
+        let mut c = ConsoleState::new();
+        c.insert_str("mea");
+        assert!(c.open_completion(vec!["mean".into()]));
+        assert_eq!(c.input, "mean");
+        // Sin candidatos no consume el Tab.
+        let mut c = ConsoleState::new();
+        c.insert_str("zzz");
+        assert!(!c.open_completion(vec!["mean".into()]));
+    }
 
     #[test]
     fn input_editing_and_history() {

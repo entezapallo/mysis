@@ -334,6 +334,9 @@ fn paint_text(
 impl eframe::App for WindowApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.handle_input(ctx);
+        if let Some(text) = self.term.take_clipboard() {
+            ctx.copy_text(text);
+        }
         if self.cell.x <= 1.0 {
             let font = self.font.clone();
             let (w, h) = ctx.fonts(|f| (f.glyph_width(&font, 'M'), f.row_height(&font)));

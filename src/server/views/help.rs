@@ -36,7 +36,7 @@ impl HelpState {
     }
 
     pub fn finish(&mut self, text: &str) {
-        self.lines = text.lines().map(str::to_string).collect();
+        self.lines = text.lines().map(strip_overstrike).collect();
         self.scroll = 0;
         self.loading = false;
     }
@@ -109,11 +109,47 @@ impl HelpState {
         let matches = self.matches();
         for idx in matches.iter().skip(self.scroll) {
             if let Some(line) = self.lines.get(*idx) {
-                lines.push(inline_line(line));
+                if is_section_header(line) {
+                    lines.push(Line::from(Span::styled(
+                        line.clone(),
+                        Style::default().add_modifier(Modifier::BOLD),
+                    )));
+                } else {
+                    lines.push(inline_line(line));
+                }
             }
         }
-        f.render_widget(Paragraph::new(lines), area);
+        f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), area);
     }
+}
+
+/// Colapsa el formato overstrike de terminal (`X\bX`, `_\bX`) a texto plano.
+pub fn strip_overstrike(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if chars.peek() == Some(&'\u{8}') {
+            chars.next(); // descarta el backspace
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Encabezado de sección de un Rd convertido a texto: `Description:`,
+/// `Usage:`, `Arguments:`, … (sin indentar y terminado en `:`).
+fn is_section_header(line: &str) -> bool {
+    let t = line.trim_end();
+    !t.is_empty()
+        && !t.starts_with(' ')
+        && t.ends_with(':')
+        && t[..t.len() - 1]
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '/' | '-' | '.'))
 }
 
 /// Parser inline de Markdown clásico: `**bold**`, `*italic*`, `_italic_`
@@ -228,18 +264,40 @@ pub fn query_code(topic: &str, path: &Path) -> String {
         r#"local({{
   con <- file("{path}", "w")
   on.exit(close(con))
+  old <- tools::Rd2txt_options()
+  on.exit(tools::Rd2txt_options(old), add = TRUE)
+  tools::Rd2txt_options(underline_titles = FALSE)
   topic <- "{topic}"
+  if (startsWith(topic, "?")) {{
+    hs <- tryCatch(utils::help.search(substring(topic, 2)), error = function(e) NULL)
+    if (is.null(hs) || !length(hs$matches)) {{
+      cat("sin resultados para ", topic, "\\n", file = con, sep = "")
+    }} else {{
+      m <- as.data.frame(hs$matches)
+      for (i in seq_len(nrow(m))) {{
+        cat(m[i, "Package"], "::", m[i, "Topic"], "  ", m[i, "Title"], "\\n", sep = "", file = con)
+      }}
+    }}
+  }} else {{
   h <- tryCatch(utils::help(topic), error = function(e) NULL)
   if (is.null(h) || length(h) == 0) {{
     hs <- tryCatch(utils::help.search(topic), error = function(e) NULL)
     if (!is.null(hs) && length(hs$matches)) {{
-      h <- utils::help(hs$matches[1, "Package"], topics = hs$matches[1, "Topic"])
+      h <- tryCatch(
+        utils::help(topic = hs$matches[1, "Topic"], package = hs$matches[1, "Package"]),
+        error = function(e) NULL
+      )
     }}
   }}
   if (is.null(h) || length(h) == 0) {{
     cat("sin ayuda para ", topic, "\\n", file = con, sep = "")
   }} else {{
-    tools::Rd2txt(utils:::.getHelpFile(h), out = con)
+    h <- h[1]
+    tryCatch(
+      tools::Rd2txt(utils:::.getHelpFile(h), out = con),
+      error = function(e) cat("error mostrando ayuda: ", conditionMessage(e), "\\n", file = con, sep = "")
+    )
+  }}
   }}
 }})"#
     )
@@ -288,5 +346,31 @@ mod tests {
         assert_eq!(h.matches().len(), 3);
         h.query = "ga".into();
         assert_eq!(h.matches(), vec![2]);
+    }
+
+    #[test]
+    fn overstrike_is_collapsed() {
+        assert_eq!(strip_overstrike("_\u{8}D_\u{8}e_\u{8}s_\u{8}c"), "Desc");
+        assert_eq!(strip_overstrike("D\u{8}D"), "D");
+        assert_eq!(strip_overstrike("plano"), "plano");
+        let mut h = HelpState::default();
+        h.finish("_\u{8}D_\u{8}e_\u{8}s_\u{8}c_\u{8}r_\u{8}i_\u{8}p_\u{8}t_\u{8}i_\u{8}o_\u{8}n:");
+        assert_eq!(h.lines[0], "Description:");
+    }
+
+    #[test]
+    fn section_headers_are_detected() {
+        assert!(is_section_header("Description:"));
+        assert!(is_section_header("Usage:"));
+        assert!(!is_section_header("     plot(x, y)"));
+        assert!(!is_section_header("http://ejemplo"));
+        assert!(!is_section_header(""));
+    }
+
+    #[test]
+    fn query_disables_underlined_titles() {
+        let code = query_code("plot", Path::new("/tmp/h.txt"));
+        assert!(code.contains("underline_titles = FALSE"));
+        assert!(code.contains("Rd2txt_options(old)"));
     }
 }

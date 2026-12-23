@@ -13,5 +13,6 @@ pub mod paths;
 pub mod piece_table;
 pub mod plot;
 pub mod pty;
+pub mod r_color;
 pub mod session_file;
 pub mod theme;

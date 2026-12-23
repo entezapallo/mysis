@@ -2,7 +2,7 @@
 //! frames (parches de celdas) que manda el server.
 
 use std::{
-    io::Stdout,
+    io::{Stdout, Write},
     os::unix::{
         net::UnixStream,
         process::CommandExt,
@@ -55,6 +55,8 @@ struct ScreenState {
     open_window: Option<u32>,
     /// `:newproject` en modo ventana: abrir ventana en ese directorio.
     open_window_dir: Option<String>,
+    /// Texto a copiar al portapapeles (OSC 52).
+    clipboard: Option<String>,
 }
 
 pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()> {
@@ -87,7 +89,14 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
             eprintln!("mysis: sesión {session}");
             (workspaces, active_workspace)
         }
-        Response::Error(e) => bail!("server: {e}"),
+        Response::Error(e) => {
+            if e.contains("protocolo incompatible") {
+                bail!(
+                    "server: {e}\n  hay un servidor de otra versión; probá `mysis kill --force` en ese directorio"
+                )
+            }
+            bail!("server: {e}")
+        }
         other => bail!("respuesta inesperada: {other:?}"),
     };
 
@@ -134,6 +143,7 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
         mouse_on: mouse_start,
         open_window: None,
         open_window_dir: None,
+        clipboard: None,
     }));
 
     let mut reader = stream.try_clone()?;
@@ -157,6 +167,9 @@ pub fn run_client(workspace: Option<String>, file: Option<String>) -> Result<()>
                 }
                 Ok(Response::OpenWindowAt(dir)) => {
                     st.open_window_dir = Some(dir);
+                }
+                Ok(Response::Clipboard(text)) => {
+                    st.clipboard = Some(text);
                 }
                 Ok(Response::Bye) => {
                     st.quit = true;
@@ -262,6 +275,16 @@ fn run_loop(
                     .stderr(Stdio::null())
                     .spawn();
             }
+        }
+
+        let clipboard = shared.lock().unwrap().clipboard.take();
+        if let Some(text) = clipboard {
+            // OSC 52: lo maneja el terminal (o nuestro host de --window).
+            use base64::Engine as _;
+            let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            let mut out = std::io::stdout();
+            let _ = write!(out, "\x1b]52;c;{encoded}\x07");
+            let _ = out.flush();
         }
 
         let mouse = shared.lock().unwrap().mouse.take();

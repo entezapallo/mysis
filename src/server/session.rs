@@ -152,9 +152,39 @@ enum Dest {
         path: PathBuf,
         started: Instant,
     },
+    /// `View(expr)`/`:data expr`: al evaluar, abrir el DataViewer de `name`.
+    View {
+        client: u64,
+        name: String,
+        started: Instant,
+    },
     /// Re-render de un plot a otra resolución; el PNG queda en `path`.
     PlotRerender {
         id: u64,
+        path: PathBuf,
+        started: Instant,
+    },
+    /// `Compute`: ejecución R con resultado estructurado para un cliente.
+    Compute {
+        client: u64,
+        path: PathBuf,
+        /// PNG de tamaño exacto, si el pedido traía `plot_size`.
+        plot_path: Option<PathBuf>,
+        text: String,
+        plot_base64: Option<String>,
+        errored: bool,
+        echo: bool,
+        /// El kernel ya mandó el ExecuteReply.
+        replied: bool,
+        /// El kernel ya mandó el Status Idle de esta ejecución (todo su iopub
+        /// llegó, incluido el PNG). Se cierra cuando ambos son true.
+        idle_seen: bool,
+        started: Instant,
+    },
+    /// `PlotSelected`: PNG del objeto a tamaño exacto en `path`.
+    PlotSelected {
+        client: u64,
+        title: String,
         path: PathBuf,
         started: Instant,
     },
@@ -239,6 +269,8 @@ struct ClientState {
     splits: Vec<SplitHit>,
     /// Split que se está arrastrando.
     drag_split: Option<SplitHit>,
+    /// Inicio de selección por líneas para copiar (modo copia).
+    copy_anchor: Option<usize>,
     /// Última posición del ratón (para hover).
     last_mouse: Option<(u16, u16)>,
 }
@@ -358,7 +390,8 @@ const COMMANDS: &[&str] = &[
     "graveyard", "diag", "jobs", "debug", "job", "stopjob", "bp", "bl", "continue", "next",
     "stepin", "stepout", "stop", "browser", "detach", "keys", "mouse", "add", "del",
     "aliases", "layout", "toolbar", "session", "name", "enew", "undo", "redo", "find",
-    "run", "source", "paste", "clearplots", "newproject", "plot",
+    "run", "source", "paste", "clearplots", "newproject", "plot", "data",
+    "compute", "plotselected",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -591,6 +624,7 @@ impl Session {
                 view_hits: Vec::new(),
                 splits: Vec::new(),
                 drag_split: None,
+                copy_anchor: None,
                 last_mouse: None,
             },
         );
@@ -1082,6 +1116,39 @@ impl Session {
             self.open_cmdline(id);
             return Action::None;
         }
+        // Modo copia en vistas de texto (Normal): `v` ancla, `y` copia, `Y` todo.
+        if self.can_copy(id) && !mods.ctrl && !mods.alt {
+            match code {
+                KeyCode::Char('v') => {
+                    let off = self.view_scroll(id);
+                    if let Some(c) = self.clients.get_mut(&id) {
+                        c.copy_anchor = Some(off);
+                    }
+                    self.status = "copiar: j/k mueve · y copia · Y todo · Esc".into();
+                    self.bump();
+                    return Action::None;
+                }
+                KeyCode::Char('Y') => {
+                    self.copy_all(id);
+                    return Action::None;
+                }
+                KeyCode::Char('y') => {
+                    if self.clients.get(&id).and_then(|c| c.copy_anchor).is_some() {
+                        let end = self.view_scroll(id);
+                        self.copy_selection(id, end);
+                        return Action::None;
+                    }
+                }
+                KeyCode::Esc => {
+                    if self.clients.get_mut(&id).and_then(|c| c.copy_anchor.take()).is_some() {
+                        self.status.clear();
+                        self.bump();
+                        return Action::None;
+                    }
+                }
+                _ => {}
+            }
+        }
         match self.focused_tag(id) {
             Some(ViewTag::Editor) => self.editor_key(id, code, mods, mode),
             Some(ViewTag::Console) => self.console_key(id, code, mods, mode),
@@ -1111,7 +1178,7 @@ impl Session {
                 Action::None
             }
             Some(ViewTag::DataViewer) => {
-                self.dataviewer_key(code);
+                self.dataviewer_key(id, code);
                 Action::None
             }
             Some(ViewTag::Viewer) => {
@@ -1315,8 +1382,7 @@ impl Session {
                             }
                             'y' => {
                                 if let Some(line) = self.with_editor(id, |ed| ed.line_text()) {
-                                    self.register = line;
-                                    self.status = "línea copiada".into();
+                                    self.copy_to_clipboard(id, line);
                                 }
                             }
                             'c' => {
@@ -1507,8 +1573,7 @@ impl Session {
                     KeyCode::Char('i') => self.pending_object = true,
                     KeyCode::Char('y') => {
                         if let Some(sel) = self.with_editor(id, |ed| ed.selected_text()).flatten() {
-                            self.register = sel;
-                            self.status = format!("copiado ({} bytes)", self.register.len());
+                            self.copy_to_clipboard(id, sel);
                         }
                         self.set_modal(id, |m| { m.escape(); });
                     }
@@ -1591,8 +1656,7 @@ impl Session {
             }
             'y' => {
                 if let Some(sel) = self.with_editor(id, |ed| ed.selected_text()).flatten() {
-                    self.register = sel;
-                    self.status = format!("copiado ({} bytes)", self.register.len());
+                    self.copy_to_clipboard(id, sel);
                 }
                 self.with_editor(id, |ed| ed.clear_selection());
             }
@@ -1601,6 +1665,28 @@ impl Session {
     }
 
     fn console_key(&mut self, id: u64, code: KeyCode, mods: Mods, mode: Mode) -> Action {
+        // Popup de completion abierto: captura navegación (antes de Enter).
+        if self.console.completion.is_some() {
+            match code {
+                KeyCode::Up | KeyCode::BackTab => self.console.completion_cycle(-1),
+                KeyCode::Down | KeyCode::Tab => self.console.completion_cycle(1),
+                KeyCode::Enter => {
+                    self.console.completion_accept();
+                    self.bump();
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    self.console.completion_close();
+                    self.bump();
+                    return Action::None;
+                }
+                _ => self.console.completion_close(),
+            }
+            if self.console.completion.is_some() {
+                self.bump();
+                return Action::None;
+            }
+        }
         if mods.ctrl && code == KeyCode::Char('c') {
             if matches!(
                 self.kernel_state,
@@ -1631,15 +1717,21 @@ impl Session {
                 let code_text = self.console.take_input();
                 if !code_text.trim().is_empty() {
                     self.console.push_history(code_text.clone());
-                    if let Some(topic) = code_text.trim().strip_prefix('?') {
-                        let topic = topic.trim().to_string();
-                        if !topic.is_empty() {
-                            self.console.echo(&code_text);
-                            self.show_view(id, ViewKind::Help);
-                            self.request_help(Some(topic));
-                            self.bump();
-                            return Action::None;
-                        }
+                    if let Some(expr) = view_call_arg(&code_text) {
+                        self.open_data_expr(id, &expr);
+                        self.bump();
+                        return Action::None;
+                    }
+                    if let Some(req) = help_call_arg(&code_text) {
+                        self.console.echo(&code_text);
+                        self.show_view(id, ViewKind::Help);
+                        let topic = match req {
+                            HelpRequest::Topic(t) => t,
+                            HelpRequest::Search(t) => format!("?{t}"),
+                        };
+                        self.request_help(Some(topic));
+                        self.bump();
+                        return Action::None;
                     }
                     self.execute(code_text, Dest::Console);
                 }
@@ -1648,7 +1740,8 @@ impl Session {
             return Action::None;
         }
         match mode {
-            Mode::Insert => match code {
+            Mode::Insert => {
+                match code {
                 KeyCode::Esc => {
                     self.set_modal(id, |m| {
                         m.escape();
@@ -1664,11 +1757,15 @@ impl Session {
                 KeyCode::Down => self.console.history_next(),
                 KeyCode::Char(c) if !mods.ctrl && !mods.alt => self.console.insert_char(c),
                 KeyCode::Tab => {
-                    let width = crate::core::config::Config::get().editor.tab_width.max(1);
-                    self.console.insert_str(&" ".repeat(width));
+                    let candidates = self.completion_candidates();
+                    if !self.console.open_completion(candidates) {
+                        let width = crate::core::config::Config::get().editor.tab_width.max(1);
+                        self.console.insert_str(&" ".repeat(width));
+                    }
                 }
                 _ => {}
-            },
+                }
+            }
             Mode::Normal => match code {
                 KeyCode::Char('i') | KeyCode::Insert => self.set_modal(id, |m| m.enter_insert()),
                 KeyCode::Char('k') | KeyCode::Up => self.console.history_prev(),
@@ -2027,7 +2124,32 @@ impl Session {
         self.bump();
     }
 
-    fn dataviewer_key(&mut self, code: KeyCode) {
+    fn dataviewer_key(&mut self, id: u64, code: KeyCode) {
+        // Input del filtro: captura todo mientras está activo.
+        if self.dataviewer.filtering {
+            match code {
+                KeyCode::Esc => {
+                    self.dataviewer.filter.clear();
+                    self.dataviewer.filtering = false;
+                    self.dataviewer.page = 0;
+                    self.dataviewer.selected = 0;
+                }
+                KeyCode::Enter => self.dataviewer.filtering = false,
+                KeyCode::Backspace => {
+                    self.dataviewer.filter.pop();
+                    self.dataviewer.page = 0;
+                    self.dataviewer.selected = 0;
+                }
+                KeyCode::Char(c) if !c.is_control() => {
+                    self.dataviewer.filter.push(c);
+                    self.dataviewer.page = 0;
+                    self.dataviewer.selected = 0;
+                }
+                _ => {}
+            }
+            self.bump();
+            return;
+        }
         match code {
             KeyCode::Char('j') | KeyCode::Down => self.dataviewer.select(1),
             KeyCode::Char('k') | KeyCode::Up => self.dataviewer.select(-1),
@@ -2048,9 +2170,30 @@ impl Session {
             }
             KeyCode::Char('s') => self.dataviewer.cycle_sort(),
             KeyCode::Char('S') => self.dataviewer.toggle_sort_dir(),
+            KeyCode::Char('f') | KeyCode::Char('/') => self.dataviewer.filtering = true,
+            KeyCode::Char('y') => {
+                let text = self
+                    .dataviewer
+                    .page_rows()
+                    .get(self.dataviewer.selected)
+                    .map(|row| row.join("\t"));
+                if let Some(text) = text {
+                    self.copy_to_clipboard(id, text);
+                }
+            }
+            KeyCode::Char('Y') => {
+                let text: Vec<String> = self
+                    .dataviewer
+                    .page_rows()
+                    .iter()
+                    .map(|row| row.join("\t"))
+                    .collect();
+                self.copy_to_clipboard(id, text.join("\n"));
+            }
             KeyCode::Char('1') => self.refresh_dataviewer(DataMode::Data),
             KeyCode::Char('2') => self.refresh_dataviewer(DataMode::Describe),
             KeyCode::Char('3') => self.refresh_dataviewer(DataMode::Frequency),
+            KeyCode::Char('4') => self.refresh_dataviewer(DataMode::Structure),
             _ => {}
         }
         self.bump();
@@ -2283,6 +2426,26 @@ impl Session {
             }
             "clearplots" => self.plots.clear(),
             "plot" => self.plot_command(arg),
+            "data" => {
+                if arg.is_empty() {
+                    self.status = "data: usa :data <nombre|expr>".into();
+                } else {
+                    self.open_data_expr(id, arg);
+                }
+            }
+            "compute" => {
+                let mut context = self.compute_context(id);
+                // El comando se escribe en la consola: su salida se ve ahí.
+                context.view_tag = "console".into();
+                self.compute(id, arg.to_string(), context);
+            }
+            "plotselected" => {
+                let mut it = arg.split_whitespace();
+                let obj = it.next().unwrap_or("");
+                let width = it.next().and_then(|s| s.parse().ok()).unwrap_or(640);
+                let height = it.next().and_then(|s| s.parse().ok()).unwrap_or(480);
+                self.plot_selected(id, obj.to_string(), width, height);
+            }
             "e" => {
                 if arg.is_empty() {
                     self.status = "e: falta la ruta".into();
@@ -2490,6 +2653,142 @@ impl Session {
         if let Err(e) = self.commands.save(&self.commands_path) {
             self.status = format!("commands.toml: {e}");
         }
+    }
+
+    /// Abre el DataViewer de una expresión: nombre simple directo, o evaluada
+    /// a `..mysis_view` y luego mostrada.
+    fn open_data_expr(&mut self, id: u64, expr: &str) {
+        let expr = expr.trim();
+        if is_identifier(expr) {
+            self.request_dataviewer(id, expr.to_string(), DataMode::Data);
+            return;
+        }
+        self.execute(
+            format!("..mysis_view <- {expr}"),
+            Dest::View {
+                client: id,
+                name: "..mysis_view".into(),
+                started: Instant::now(),
+            },
+        );
+    }
+
+    /// Candidatos locales para Tab en la consola: comandos `:`, objetos del
+    /// Environment e historial.
+    fn completion_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if self.console.input.trim_start().starts_with(':') {
+            out.extend(COMMANDS.iter().map(|c| format!(":{c}")));
+        }
+        out.extend(self.env.rows.iter().map(|r| r.name.clone()));
+        out.extend(self.console.history.iter().rev().cloned());
+        out
+    }
+
+    // ---------- copiar al portapapeles ----------
+
+    /// Vistas de solo lectura con texto copiable (Normal).
+    fn can_copy(&self, id: u64) -> bool {
+        if self.mode(id) == Mode::Insert {
+            return false;
+        }
+        matches!(
+            self.focused_tag(id),
+            Some(ViewTag::Help | ViewTag::Viewer | ViewTag::Jobs | ViewTag::Console)
+        )
+    }
+
+    /// Líneas de texto de la vista enfocada.
+    fn view_text(&self, id: u64) -> Option<Vec<String>> {
+        match self.focused_tag(id)? {
+            ViewTag::Help => Some(
+                self.help
+                    .matches()
+                    .iter()
+                    .filter_map(|i| self.help.lines.get(*i).cloned())
+                    .collect(),
+            ),
+            ViewTag::Viewer => Some(self.viewer.markdown.lines().map(str::to_string).collect()),
+            ViewTag::Jobs => self
+                .jobs
+                .jobs
+                .get(self.jobs_state.selected)
+                .map(|j| j.lines.iter().cloned().collect()),
+            ViewTag::Console => {
+                let mut lines: Vec<String> = self
+                    .console
+                    .lines
+                    .iter()
+                    .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                    .collect();
+                if let Some(pending) = self.console.pending_line() {
+                    lines.push(pending);
+                }
+                lines.push(format!("{}{}", self.console.prompt(), self.console.input));
+                Some(lines)
+            }
+            _ => None,
+        }
+    }
+
+    /// Offset de scroll de la vista (para anclar la selección).
+    fn view_scroll(&self, id: u64) -> usize {
+        match self.focused_tag(id) {
+            Some(ViewTag::Help) => self.help.scroll,
+            Some(ViewTag::Viewer) => self.viewer.scroll,
+            Some(ViewTag::Jobs) => self.jobs_state.scroll,
+            _ => 0,
+        }
+    }
+
+    fn copy_all(&mut self, id: u64) {
+        let Some(lines) = self.view_text(id) else {
+            return;
+        };
+        let last = lines.len().saturating_sub(1);
+        self.copy_range(id, 0, last);
+    }
+
+    fn copy_selection(&mut self, id: u64, end: usize) {
+        let anchor = self
+            .clients
+            .get(&id)
+            .and_then(|c| c.copy_anchor)
+            .unwrap_or(0);
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.copy_anchor = None;
+        }
+        self.copy_range(id, anchor.min(end), anchor.max(end));
+    }
+
+    fn copy_range(&mut self, id: u64, start: usize, end: usize) {
+        let Some(lines) = self.view_text(id) else {
+            return;
+        };
+        if lines.is_empty() {
+            self.status = "nada que copiar".into();
+            self.bump();
+            return;
+        }
+        let a = start.min(lines.len() - 1);
+        let b = end.min(lines.len() - 1).max(a);
+        let text = lines[a..=b].join("\n");
+        self.copy_to_clipboard(id, text);
+    }
+
+    /// Registro interno + portapapeles del sistema (OSC 52 vía cliente).
+    fn copy_to_clipboard(&mut self, id: u64, text: String) {
+        if text.is_empty() {
+            self.status = "nada que copiar".into();
+            self.bump();
+            return;
+        }
+        self.register = text.clone();
+        if let Some(c) = self.clients.get_mut(&id) {
+            c.outbox.push(Response::Clipboard(text.clone()));
+        }
+        self.status = format!("copiado ({} bytes)", text.len());
+        self.bump();
     }
 
     /// `:plot [next|prev|goto <id>|save <nombre> [id]|list]...` (se encadenan).
@@ -3461,6 +3760,182 @@ impl Session {
         self.execute(code, Dest::Console);
     }
 
+    /// Único endpoint de ejecución: corre `expr` en R y devuelve un
+    /// `ComputeResult` estructurado al cliente que lo pidió.
+    pub fn compute(&mut self, id: u64, expr: String, context: ComputeContext) {
+        // Sin expresión explícita, la selección del editor es la entrada.
+        let expr = if expr.trim().is_empty() {
+            context.selection.clone().unwrap_or_default()
+        } else {
+            expr
+        };
+        let expr = expr.trim().to_string();
+        if expr.is_empty() {
+            self.status = "compute: expresión vacía".into();
+            self.bump();
+            return;
+        }
+        let echo = context.view_tag == "console";
+        if echo {
+            self.console.echo(&expr);
+        }
+        let nonce = Uuid::new_v4().simple().to_string();
+        let path = self.paths.session_dir.join(format!("compute-{nonce}.txt"));
+        let plot_path = context
+            .plot_size
+            .filter(|(w, h)| *w > 0 && *h > 0)
+            .map(|_| self.paths.session_dir.join(format!("compute-{nonce}.png")));
+        let code = crate::rbridge::compute_code(&expr, &context, &path, plot_path.as_deref());
+        self.execute(
+            code,
+            Dest::Compute {
+                client: id,
+                path,
+                plot_path,
+                text: String::new(),
+                plot_base64: None,
+                errored: false,
+                echo,
+                replied: false,
+                idle_seen: false,
+                started: Instant::now(),
+            },
+        );
+    }
+
+    /// Re-renderiza un objeto R a un PNG del tamaño exacto pedido.
+    pub fn plot_selected(&mut self, id: u64, obj_name: String, width: u32, height: u32) {
+        let obj_name = obj_name.trim().to_string();
+        if obj_name.is_empty() {
+            self.status = "plotselected: falta el objeto".into();
+            self.bump();
+            return;
+        }
+        let nonce = Uuid::new_v4().simple().to_string();
+        let path = self
+            .paths
+            .session_dir
+            .join(format!("plotselected-{nonce}.png"));
+        let code = crate::rbridge::plot_code(&obj_name, width, height, &path);
+        self.execute(
+            code,
+            Dest::PlotSelected {
+                client: id,
+                title: obj_name,
+                path,
+                started: Instant::now(),
+            },
+        );
+    }
+
+    /// Contexto del pedido actual: vista enfocada, selección y cursor.
+    fn compute_context(&self, id: u64) -> ComputeContext {
+        let view_tag = self
+            .focused_tag(id)
+            .map(|t| format!("{t:?}").to_lowercase())
+            .unwrap_or_default();
+        let (selection, cursor_pos) = match self.focused_editor(id) {
+            Some(ed) => {
+                let (row, col) = ed.cursor_pos();
+                (ed.selected_text(), Some((col as u32, row as u32)))
+            }
+            None => (None, None),
+        };
+        let workspace = self
+            .clients
+            .get(&id)
+            .and_then(|c| self.workspaces.iter().find(|w| w.id == c.active_ws))
+            .map(|w| w.name.clone());
+        ComputeContext {
+            view_tag,
+            selection,
+            workspace,
+            cursor_pos,
+            plot_size: None,
+            extra: None,
+        }
+    }
+
+    fn send_to_client(&mut self, client: u64, msg: Response) {
+        if let Some(c) = self.clients.get_mut(&client) {
+            c.outbox.push(msg);
+        }
+    }
+
+    /// Cierra un `Compute` leyendo el metadata que escribió R y respondiendo al
+    /// cliente. `fallback` reemplaza un `ok` cuando la ejecución no terminó
+    /// (timeout).
+    fn finish_compute(&mut self, dest: Dest, fallback: &str) {
+        let Dest::Compute {
+            client,
+            path,
+            plot_path,
+            text,
+            plot_base64,
+            errored,
+            echo,
+            ..
+        } = dest
+        else {
+            return;
+        };
+        let meta = std::fs::read_to_string(&path).unwrap_or_default();
+        std::fs::remove_file(&path).ok();
+        // El PNG de tamaño exacto manda sobre el que largó el device de Ark.
+        let plot_base64 = match plot_path {
+            Some(plot_path) => {
+                let bytes = std::fs::read(&plot_path).unwrap_or_default();
+                std::fs::remove_file(&plot_path).ok();
+                if bytes.is_empty() {
+                    plot_base64
+                } else {
+                    if echo {
+                        self.plots.add_png(bytes.clone());
+                    }
+                    Some(crate::rbridge::encode_png(&bytes))
+                }
+            }
+            None => plot_base64,
+        };
+        let mut result = crate::rbridge::compute_result(text, plot_base64, &meta, errored);
+        if result.info == "ok" && !fallback.is_empty() {
+            result.info = fallback.to_string();
+        }
+        if echo && !result.text.is_empty() {
+            self.console.append_plain(&result.text);
+            self.console.append_plain("\n");
+        }
+        self.send_to_client(client, Response::Computed(result));
+    }
+
+    /// Cierra un `PlotSelected` leyendo el PNG generado.
+    fn finish_plot_selected(&mut self, dest: Dest, fallback: &str) {
+        let Dest::PlotSelected {
+            client,
+            title,
+            path,
+            ..
+        } = dest
+        else {
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        std::fs::remove_file(&path).ok();
+        let title = if bytes.is_empty() && !fallback.is_empty() {
+            format!("{title} ({fallback})")
+        } else {
+            title
+        };
+        if !bytes.is_empty() {
+            self.plots.add_png_titled(bytes.clone(), title.clone());
+        }
+        let result = PlotResult {
+            png_base64: crate::rbridge::encode_png(&bytes),
+            title,
+        };
+        self.send_to_client(client, Response::PlotRendered(result));
+    }
+
     fn ensure_kernel(&mut self) {
         if self.kernel.is_some() || self.kernel_state == KernelState::Dead {
             return;
@@ -3502,7 +3977,11 @@ impl Session {
             Dest::Console => (true, true),
             // Sin stdin: si R pregunta algo, falla en vez de colgarse.
             Dest::Install { .. } => (true, false),
-            Dest::Query { .. } | Dest::PlotRerender { .. } => (false, false),
+            Dest::Query { .. }
+            | Dest::PlotRerender { .. }
+            | Dest::View { .. }
+            | Dest::Compute { .. }
+            | Dest::PlotSelected { .. } => (false, false),
         };
         self.pending.insert(id.clone(), dest);
         if !kernel.execute(id.clone(), code, false, store_history, allow_stdin) {
@@ -3682,17 +4161,7 @@ impl Session {
             .paths
             .session_dir
             .join(format!("plot-render-{id}-{width}x{height}.png"));
-        let code = format!(
-            r#"local({{
-  f <- "{}"
-  grDevices::png(f, width = {}, height = {}, res = 96)
-  on.exit(grDevices::dev.off(), add = TRUE)
-  tryCatch(grDevices::dev.copy(which = grDevices::dev.prev()), error = function(e) NULL)
-}})"#,
-            path.display(),
-            width,
-            height
-        );
+        let code = crate::rbridge::rerender_code(&path, width, height);
         self.execute(
             code,
             Dest::PlotRerender {
@@ -4608,6 +5077,14 @@ impl Session {
                     ExecutionState::Idle => {
                         self.kernel_state = KernelState::Idle;
                         self.console.busy = false;
+                        if let Some(pid) = &pid {
+                            if let Some(Dest::Compute { idle_seen, .. }) =
+                                self.pending.get_mut(pid)
+                            {
+                                *idle_seen = true;
+                            }
+                        }
+                        self.finish_ready_computes();
                         if self.needs_env_refresh && !self.env.loading {
                             self.needs_env_refresh = false;
                             self.request_env();
@@ -4618,29 +5095,61 @@ impl Session {
             }
             JupyterMessageContent::StreamContent(stream) => {
                 let stderr = matches!(stream.name, jupyter_protocol::Stdio::Stderr);
-                self.console.append_stream(stderr, &stream.text);
-            }
-            JupyterMessageContent::DisplayData(data) => {
-                self.on_media(&data.data, false);
-            }
-            JupyterMessageContent::ExecuteResult(result) => {
-                self.on_media(&result.data, true);
-            }
-            JupyterMessageContent::ErrorOutput(err) => {
+                let mut echo = true;
                 if let Some(pid) = &pid {
-                    match self.pending.remove(pid) {
-                        Some(Dest::Query { kind, path, .. }) => {
-                            self.finish_query(kind, &path, true)
-                        }
-                        Some(Dest::Install { path, .. }) => self.finish_install(&path, true),
-                        Some(Dest::PlotRerender { id, path, .. }) => {
-                            self.finish_plot_rerender(id, &path)
-                        }
-                        _ => {}
+                    if let Some(Dest::Compute { text, .. }) = self.pending.get_mut(pid) {
+                        text.push_str(&stream.text);
+                        // El texto se muestra al cerrar el Compute, ya ordenado.
+                        echo = false;
                     }
                 }
-                self.console
-                    .append_error(&err.ename, &err.evalue, &err.traceback);
+                if echo {
+                    self.console.append_stream(stderr, &stream.text);
+                }
+            }
+            JupyterMessageContent::DisplayData(data) => {
+                self.on_media(pid.as_deref(), &data.data, false);
+            }
+            JupyterMessageContent::ExecuteResult(result) => {
+                self.on_media(pid.as_deref(), &result.data, true);
+            }
+            JupyterMessageContent::ErrorOutput(err) => {
+                let mut echo = true;
+                if let Some(pid) = &pid {
+                    let is_compute = self
+                        .pending
+                        .get(pid)
+                        .map(|d| matches!(d, Dest::Compute { .. }))
+                        .unwrap_or(false);
+                    if is_compute {
+                        if let Some(Dest::Compute {
+                            text,
+                            errored,
+                            echo: e,
+                            ..
+                        }) = self.pending.get_mut(pid)
+                        {
+                            text.push_str(&format!("Error: {}: {}\n", err.ename, err.evalue));
+                            *errored = true;
+                            echo = *e;
+                        }
+                    } else {
+                        match self.pending.remove(pid) {
+                            Some(Dest::Query { kind, path, .. }) => {
+                                self.finish_query(kind, &path, true)
+                            }
+                            Some(Dest::Install { path, .. }) => self.finish_install(&path, true),
+                            Some(Dest::PlotRerender { id, path, .. }) => {
+                                self.finish_plot_rerender(id, &path)
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if echo {
+                    self.console
+                        .append_error(&err.ename, &err.evalue, &err.traceback);
+                }
             }
             JupyterMessageContent::CommMsg(comm) => {
                 if self.dap_comm_id.as_deref() == Some(comm.comm_id.0.as_str()) {
@@ -4654,6 +5163,14 @@ impl Session {
     fn on_shell(&mut self, msg: JupyterMessage) {
         if let JupyterMessageContent::ExecuteReply(_) = msg.content {
             let Some(pid) = parent_id(&msg) else { return };
+            // Un Compute espera Idle + ExecuteReply, en cualquier orden.
+            if matches!(self.pending.get(&pid), Some(Dest::Compute { .. })) {
+                if let Some(Dest::Compute { replied, .. }) = self.pending.get_mut(&pid) {
+                    *replied = true;
+                }
+                self.finish_ready_computes();
+                return;
+            }
             match self.pending.remove(&pid) {
                 // El archivo ya está cerrado cuando el kernel responde.
                 Some(Dest::Query { kind, path, .. }) => self.finish_query(kind, &path, true),
@@ -4661,20 +5178,51 @@ impl Session {
                 Some(Dest::PlotRerender { id, path, .. }) => {
                     self.finish_plot_rerender(id, &path)
                 }
+                Some(Dest::View { client, name, .. }) => {
+                    self.request_dataviewer(client, name, DataMode::Data);
+                }
+                Some(dest @ Dest::PlotSelected { .. }) => self.finish_plot_selected(dest, ""),
                 // La consola no espera nada: no acumular en `pending`.
                 _ => {}
             }
         }
     }
 
-    fn on_media(&mut self, media: &Media, echo_plain: bool) {
+    /// Cierra los `Compute` que ya recibieron ExecuteReply e Idle. Se llama en
+    /// ambos eventos, así el orden entre shell e iopub no importa.
+    fn finish_ready_computes(&mut self) {
+        let keys: Vec<String> = self
+            .pending
+            .iter()
+            .filter(|(_, d)| {
+                matches!(
+                    d,
+                    Dest::Compute {
+                        replied: true,
+                        idle_seen: true,
+                        ..
+                    }
+                )
+            })
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in keys {
+            if let Some(dest) = self.pending.remove(&key) {
+                self.finish_compute(dest, "");
+            }
+        }
+    }
+
+    fn on_media(&mut self, pid: Option<&str>, media: &Media, echo_plain: bool) {
         let mut png = None;
+        let mut png_base64 = None;
         let mut svg = None;
         let mut plain = None;
         for item in &media.content {
             match item {
                 MediaType::Png(data) => {
                     png = crate::core::plot::decode_png(data);
+                    png_base64 = Some(data.clone());
                 }
                 MediaType::Svg(text) => svg = Some(text.clone()),
                 MediaType::Plain(text) => plain = Some(text.clone()),
@@ -4683,17 +5231,43 @@ impl Session {
             }
         }
         let has_image = png.is_some() || svg.is_some();
-        if let Some(png) = png {
-            self.plots.add_png(png);
+        // Un Compute acumula su texto y su PNG en el response estructurado.
+        let mut is_compute = false;
+        let mut show_plot = true;
+        if let Some(pid) = pid {
+            if let Some(Dest::Compute {
+                text,
+                plot_base64,
+                echo,
+                ..
+            }) = self.pending.get_mut(pid)
+            {
+                is_compute = true;
+                show_plot = *echo;
+                if png_base64.is_some() {
+                    *plot_base64 = png_base64;
+                }
+                if let Some(plain) = &plain {
+                    if !has_image {
+                        text.push_str(plain);
+                        text.push('\n');
+                    }
+                }
+            }
         }
-        if let Some(svg) = svg {
-            self.plots.add_svg(svg);
+        if show_plot {
+            if let Some(png) = png {
+                self.plots.add_png(png);
+            }
+            if let Some(svg) = svg {
+                self.plots.add_svg(svg);
+            }
         }
         let Some(plain) = plain else { return };
         if has_image {
             return;
         }
-        if echo_plain || !has_image {
+        if !is_compute && (echo_plain || !has_image) {
             self.console.append_plain(&plain);
             self.console.append_plain("\n");
         }
@@ -4768,6 +5342,12 @@ impl Session {
                 Dest::PlotRerender { started, .. } => {
                     started.elapsed() > Duration::from_secs(60)
                 }
+                Dest::View { started, .. } => started.elapsed() > Duration::from_secs(30),
+                // Una expresión R puede tardar; el corte es solo red de seguridad.
+                Dest::Compute { started, .. } => started.elapsed() > Duration::from_secs(300),
+                Dest::PlotSelected { started, .. } => {
+                    started.elapsed() > Duration::from_secs(60)
+                }
                 Dest::Console => false,
             })
             .map(|(k, _)| k.clone())
@@ -4778,6 +5358,10 @@ impl Session {
                 Some(Dest::Install { path, .. }) => self.finish_install(&path, false),
                 Some(Dest::PlotRerender { id, path, .. }) => {
                     self.finish_plot_rerender(id, &path)
+                }
+                Some(dest @ Dest::Compute { .. }) => self.finish_compute(dest, "timeout"),
+                Some(dest @ Dest::PlotSelected { .. }) => {
+                    self.finish_plot_selected(dest, "timeout")
                 }
                 _ => {}
             }
@@ -5546,6 +6130,91 @@ fn project_template(name: &str, template: &str) -> Vec<(&'static str, String)> {
     out
 }
 
+/// ¿Es un nombre R simple (sin operadores)?
+fn is_identifier(text: &str) -> bool {
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '.' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+}
+
+/// `View(iris)` / `utils::View(head(iris))` → `Some("iris")` / `Some("head(iris)")`.
+fn view_call_arg(line: &str) -> Option<String> {
+    let t = line.trim();
+    let t = t.strip_prefix("utils::").unwrap_or(t);
+    let rest = t.strip_prefix("View(")?;
+    let inner = rest.strip_suffix(')')?.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+/// `str()`, `stats::str`, `` `str` `` → `str`.
+fn clean_help_topic(raw: &str) -> String {
+    let t = raw.trim().trim_matches('`');
+    let t = t.rsplit("::").next().unwrap_or(t);
+    let t = t.split('(').next().unwrap_or(t).trim();
+    t.trim_end_matches(')').trim().to_string()
+}
+
+/// Pedido de ayuda detectado en la consola.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum HelpRequest {
+    Topic(String),
+    Search(String),
+}
+
+fn unquote_r_arg(s: &str) -> String {
+    let s = s.trim();
+    let s = s.trim_matches('`');
+    if s.len() >= 2 {
+        let bytes = s.as_bytes();
+        let (first, last) = (bytes[0], bytes[s.len() - 1]);
+        if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+            return s[1..s.len() - 1].to_string();
+        }
+    }
+    s.to_string()
+}
+
+/// `?tema`, `??tema`, `help(tema)`, `help.search(tema)` → pedido de ayuda.
+/// Solo acepta una llamada completa: `x <- help(plot)` no matchea.
+fn help_call_arg(line: &str) -> Option<HelpRequest> {
+    let t = line.trim();
+    if let Some(rest) = t.strip_prefix("??") {
+        let topic = clean_help_topic(rest);
+        return (!topic.is_empty()).then_some(HelpRequest::Search(topic));
+    }
+    if let Some(rest) = t.strip_prefix('?') {
+        let topic = clean_help_topic(rest);
+        return (!topic.is_empty()).then_some(HelpRequest::Topic(topic));
+    }
+    let t = t
+        .strip_prefix("utils::")
+        .or_else(|| t.strip_prefix("base::"))
+        .or_else(|| t.strip_prefix("tools::"))
+        .unwrap_or(t);
+    if let Some(rest) = t.strip_prefix("help.search(") {
+        let inner = rest.strip_suffix(')')?.trim();
+        let topic = clean_help_topic(&unquote_r_arg(inner.split(',').next().unwrap_or("")));
+        return (!topic.is_empty()).then_some(HelpRequest::Search(topic));
+    }
+    if let Some(rest) = t.strip_prefix("help(") {
+        let inner = rest.strip_suffix(')')?.trim();
+        let first = inner.split(',').next().unwrap_or("").trim();
+        if first.starts_with("package") {
+            return None;
+        }
+        let topic = clean_help_topic(&unquote_r_arg(first));
+        return (!topic.is_empty()).then_some(HelpRequest::Topic(topic));
+    }
+    None
+}
+
 fn simple_view(kind: &str) -> SavedView {
     SavedView {
         kind: kind.into(),
@@ -5622,6 +6291,8 @@ const KEY_CHEATSHEET: &str = "\
   Viewer, Graveyard, Diagnostics, Jobs, Debug, Terminal, Help
 - `:mouse on`: click, rueda, arrastre (bordes de pane incluidos), doble click
 - En Help: `/` busca, `n/N` salta, `Esc` limpia
+- Copiar en vistas: `v` ancla · `j/k` extiende · `y` copia · `Y` todo (OSC 52)
+- Consola: `Tab` completa · DataViewer: `f` filtra · `4` estructura · `y` copia
 
 ## Editor (modo Normal)
 
@@ -5640,6 +6311,7 @@ const KEY_CHEATSHEET: &str = "\
 `:w :wa :q :q! :wq :e <ruta>` · `:sp :vsp :only` · `:restart :interrupt :clear`
 `:ws <n|next|prev|new|close> :ls` · `:env :files :plots :term :console :history
 :help <tema> :packages :install <pkg> :viewer :graveyard :diag :jobs :debug`
+`:data <expr>` · `View(expr)` abre el DataViewer
 `:job [archivo] :stopjob` · `:bp :bl :continue :next :stepin :stepout :stop :browser`
 `:add <n> <cmd> :del <n> :aliases` · `:layout [save|delete] <n>`
 `:enew :undo :redo :find :run :source :paste :clearplots`
@@ -6904,6 +7576,109 @@ mod tests {
         cmd(&mut s, id, "toolbar off");
         let _ = s.render_for(id);
         assert!(s.clients[&id].toolbar_hits.is_empty());
+    }
+
+    #[test]
+    fn view_call_and_data_open_dataviewer() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.workspaces[0].focused = 2; // consola
+
+        // `View(iris)` se intercepta: no va al kernel.
+        s.console.insert_str("View(iris)");
+        s.handle_input(id, key(KeyCode::Enter));
+        assert_eq!(s.focused_tag(id), Some(ViewTag::DataViewer));
+        assert_eq!(s.dataviewer.source, "iris");
+
+        // Y también por comando.
+        cmd(&mut s, id, "data mtcars");
+        assert_eq!(s.dataviewer.source, "mtcars");
+    }
+
+    #[test]
+    fn help_topic_is_normalized() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.workspaces[0].focused = 2; // consola
+        for raw in ["str()", "stats::str", "`str`"] {
+            s.help.topic = None;
+            // Tras cada consulta el foco queda en Help: volver a la consola.
+            s.focus_console(id);
+            s.console.insert_str(&format!("?{raw}"));
+            s.handle_input(id, key(KeyCode::Enter));
+            assert_eq!(s.help.topic.as_deref(), Some("str"), "tema {raw:?}");
+        }
+    }
+
+    #[test]
+    fn tab_completes_console_from_commands() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.workspaces[0].focused = 2; // consola
+        s.handle_input(id, key(KeyCode::Char('i')));
+        s.console.insert_str(":w");
+        s.handle_input(id, key(KeyCode::Tab));
+        let items = &s.console.completion.as_ref().expect("popup").items;
+        assert!(items.contains(&":w".to_string()));
+        assert!(items.contains(&":ws".to_string()));
+        // Enter acepta el seleccionado.
+        s.handle_input(id, key(KeyCode::Enter));
+        assert!(s.console.input.starts_with(":w"));
+        assert!(s.console.completion.is_none());
+    }
+
+    #[test]
+    fn help_requests_route_to_help_view() {
+        assert_eq!(
+            help_call_arg("?plot"),
+            Some(HelpRequest::Topic("plot".into()))
+        );
+        assert_eq!(
+            help_call_arg("??plot"),
+            Some(HelpRequest::Search("plot".into()))
+        );
+        assert_eq!(
+            help_call_arg("help(plot)"),
+            Some(HelpRequest::Topic("plot".into()))
+        );
+        assert_eq!(
+            help_call_arg("utils::help(\"plot\")"),
+            Some(HelpRequest::Topic("plot".into()))
+        );
+        assert_eq!(
+            help_call_arg("help.search('plot')"),
+            Some(HelpRequest::Search("plot".into()))
+        );
+        // Solo una llamada completa, no código embebido.
+        assert_eq!(help_call_arg("x <- help(plot)"), None);
+        assert_eq!(help_call_arg("help(package = \"graphics\")"), None);
+    }
+
+    #[test]
+    fn copies_help_view_to_clipboard() {
+        let mut s = session();
+        let (id, _r) = s.add_client(120, 40, "test".into(), Caps::default());
+        s.handle_input(id, alt(KeyCode::Char('H')));
+        s.help.finish("linea uno\nlinea dos\nlinea tres");
+        s.help.scroll = 1;
+        // v ancla en la línea visible, j baja, y copia el rango.
+        s.handle_input(id, key(KeyCode::Char('v')));
+        s.handle_input(id, key(KeyCode::Char('j')));
+        s.handle_input(id, key(KeyCode::Char('y')));
+        let out = s.take_outbox(id);
+        assert!(
+            matches!(out.first(), Some(Response::Clipboard(t)) if t == "linea dos\nlinea tres"),
+            "outbox: {out:?}"
+        );
+        assert_eq!(s.register, "linea dos\nlinea tres");
+
+        // Y copia todo.
+        s.handle_input(id, key(KeyCode::Char('Y')));
+        let out = s.take_outbox(id);
+        assert!(
+            matches!(out.first(), Some(Response::Clipboard(t)) if t == "linea uno\nlinea dos\nlinea tres"),
+            "outbox: {out:?}"
+        );
     }
 
     #[test]

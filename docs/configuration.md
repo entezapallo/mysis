@@ -98,6 +98,8 @@ editor_selection = "#3a5a8a"
 | `taskbar_active` | `darkgray` | Fondo del workspace activo |
 | `error` / `warning` / `success` / `info` | `lightred` / `yellow` / `lightgreen` / `lightcyan` | Estados del kernel y mensajes |
 | `prompt` | `lightgreen` | Prompt de la consola R |
+| `string` / `number` / `constant` | `lightgreen` / `lightcyan` / `lightmagenta` | Coloreo de código R |
+| `keyword` / `comment` / `date` / `na` | `yellow` / `darkgray` / `lightmagenta` / `darkgray` | Coloreo de código R |
 | `editor_cursor` / `editor_selection` | `default` / `darkgray` | Cursor y selección del editor |
 
 ## Alias y layouts de usuario

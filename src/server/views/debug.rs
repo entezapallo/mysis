@@ -91,7 +91,7 @@ impl DebugState {
                 )));
             }
         }
-        f.render_widget(Paragraph::new(lines), rows[0]);
+        f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), rows[0]);
 
         let mut vars: Vec<Line> = Vec::new();
         vars.push(Line::from(Span::styled(
@@ -116,7 +116,7 @@ impl DebugState {
                 },
             ]));
         }
-        f.render_widget(Paragraph::new(vars), rows[1]);
+        f.render_widget(Paragraph::new(vars).wrap(ratatui::widgets::Wrap { trim: false }), rows[1]);
     }
 }
 

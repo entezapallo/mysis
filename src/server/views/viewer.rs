@@ -119,7 +119,7 @@ impl ViewerState {
         }
         let skip = self.scroll.min(lines.len());
         let visible: Vec<Line> = lines.into_iter().skip(skip).collect();
-        f.render_widget(Paragraph::new(visible), area);
+        f.render_widget(Paragraph::new(visible).wrap(ratatui::widgets::Wrap { trim: false }), area);
     }
 }
 

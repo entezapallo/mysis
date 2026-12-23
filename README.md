@@ -94,7 +94,6 @@ tests/              e2e por protocolo, Ark, PTY, editor, jobs, ventana, smoke
 scripts/smoke.sh    smoke del TUI en PTY
 man/mysis.1         man page
 docs/               referencia de teclas, comandos y configuración
-plan.md             plan y decisiones de diseño
 ```
 
 No entra: HTML/Shiny, protocolos de imagen de terminal (los plots van por

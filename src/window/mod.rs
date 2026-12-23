@@ -22,6 +22,14 @@ pub fn run_window(dir: Option<PathBuf>) -> Result<()> {
         || std::env::var_os("MYSIS_WINDOW_FOREGROUND").is_some();
     if !foreground {
         let exe = std::env::current_exe().context("current_exe")?;
+        // stderr a un log: si la ventana no abre, el motivo no se pierde.
+        let log_dir = crate::core::paths::state_dir().join("logs");
+        std::fs::create_dir_all(&log_dir).ok();
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_dir.join("window.log"))
+            .ok();
         let mut cmd = Command::new(exe);
         cmd.arg("--window");
         if let Some(dir) = &dir {
@@ -30,7 +38,10 @@ pub fn run_window(dir: Option<PathBuf>) -> Result<()> {
         cmd.env("MYSIS_WINDOW_CHILD", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(match log {
+                Some(file) => Stdio::from(file),
+                None => Stdio::null(),
+            });
         unsafe {
             cmd.pre_exec(|| {
                 libc::setsid();

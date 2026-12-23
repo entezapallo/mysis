@@ -65,7 +65,7 @@ pub fn render(f: &mut Frame, area: Rect, items: &[(PathBuf, Diagnostic)], select
         "j/k elegir · Enter abre en la posición · q cierra",
         Style::default().fg(Color::DarkGray),
     )));
-    f.render_widget(Paragraph::new(lines), area);
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), area);
 }
 
 fn one_line(s: &str) -> String {

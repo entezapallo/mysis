@@ -46,6 +46,7 @@ Se abre con `:` y reemplaza la barra de estado mientras está activa.
 | | `:graveyard` | Graveyard |
 | | `:diag` | Diagnostics |
 | | `:jobs` | Jobs |
+| | `:data <nombre\|expr>` | Abre el DataViewer (`iris`, `head(mtcars)`) |
 | | `:debug` | Debug |
 | Jobs | `:job [archivo]` | Lanzar job (archivo del editor si se omite) |
 | | `:stopjob` | Detener el job seleccionado |
@@ -62,6 +63,8 @@ Se abre con `:` y reemplaza la barra de estado mientras está activa.
 | | `:find` | Buscar en el editor |
 | | `:paste` | Pegar el registro interno |
 | Código | `:run` `:source` | Correr línea/selección o archivo/chunk |
+| | `:compute <expr>` | Ejecuta R y muestra texto, data frame y plot del resultado |
+| | `:plotselected <obj> [w h]` | Re-renderiza un objeto R a PNG del tamaño pedido |
 | Plots | `:plot next\|prev` | Siguiente / anterior plot |
 | | `:plot goto <id>` | Ir al plot por correlativo |
 | | `:plot save <nombre> [id]` | Guardar el plot presente (o el id) |

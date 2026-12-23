@@ -1,6 +1,17 @@
 # Vistas
 
-Navegación común: `j/k` o `↓/↑` mover, `g`/`G` primero/último.
+Navegación común: `j/k` o `↓/↑` mover, `g`/`G` primero/último. El texto largo
+se envuelve (no se corta).
+
+**Copiar** (Help, Viewer, Jobs y Consola en modo Normal):
+
+| Tecla | Acción |
+|---|---|
+| `v` | Ancla la selección en la línea visible |
+| `j` / `k` | Extiende la selección |
+| `y` | Copia el rango (registro interno + portapapeles OSC 52) |
+| `Y` | Copia toda la vista |
+| `Esc` | Cancela |
 
 ## Environment
 
@@ -74,12 +85,17 @@ TUI sigue mostrando halfblocks; el PNG guardado es el real.
 
 ## DataViewer
 
+La tabla calcula el ancho de cada columna según el contenido, alinea a la derecha
+las columnas numéricas y colorea las celdas por tipo (número, string, `NA`, lógico).
+
 | Tecla | Acción |
 |---|---|
 | `h/l` o `←/→`, `0` | Scroll horizontal / inicio |
 | `n/p` o `PageDown/PageUp` | Página siguiente/anterior |
 | `s` / `S` | Ordenar por columna / cambiar dirección |
-| `1` / `2` / `3` | Datos / describe / frecuencia |
+| `1` / `2` / `3` / `4` | Datos / describe / frecuencia / estructura (`str`) |
+| `f` o `/` | Filtrar filas (texto; `Enter` aplica, `Esc` limpia) |
+| `y` / `Y` | Copiar la fila seleccionada / toda la página (OSC 52) |
 
 ## Graveyard
 

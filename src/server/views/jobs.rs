@@ -99,7 +99,7 @@ impl JobsState {
                 Style::default().add_modifier(Modifier::DIM),
             )));
         }
-        f.render_widget(Paragraph::new(out), rows[1]);
+        f.render_widget(Paragraph::new(out).wrap(ratatui::widgets::Wrap { trim: false }), rows[1]);
     }
 }
 

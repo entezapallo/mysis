@@ -251,6 +251,12 @@ fn handle_request(
             )?;
         }
         Request::Run { code } => session.run_code(code),
+        Request::Compute { expr, context } => session.compute(id, expr, context),
+        Request::PlotSelected {
+            obj_name,
+            width,
+            height,
+        } => session.plot_selected(id, obj_name, width, height),
         Request::Interrupt => session.interrupt(),
         Request::RestartKernel => session.restart_kernel(),
         Request::OpenFile { path } => session.open_file(id, PathBuf::from(path)),

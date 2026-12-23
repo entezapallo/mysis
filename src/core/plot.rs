@@ -56,8 +56,15 @@ impl PlotStore {
         self.cache = None;
     }
 
-    pub fn add_svg(&mut self, svg: String) {
-        self.next_id += 1;
+    /// Agrega un PNG con título propio (p. ej. el objeto de `PlotSelected`).
+    pub fn add_png_titled(&mut self, png: Vec<u8>, title: String) {
+        self.add_png(png);
+        if let Some(item) = self.items.last_mut() {
+            item.title = title;
+        }
+    }
+
+    pub fn add_svg(&mut self, svg: String) {        self.next_id += 1;
         let id = self.next_id;
         self.items.push(PlotItem {
             id,

@@ -7,7 +7,7 @@ use std::io::{Read, Write};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-pub const PROTO_VERSION: u32 = 4;
+pub const PROTO_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mods {
@@ -143,6 +143,48 @@ pub struct Caps {
     pub protocol: String,
 }
 
+/// Contexto que acompaña a un `Compute`: qué panel del TUI lo pidió y qué
+/// había seleccionado el usuario. El kernel no lo interpreta; el server lo usa
+/// para decidir cómo mostrar el resultado y qué nombre de objeto recordar.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeContext {
+    /// Vista que originó el pedido (`console`, `editor`, `files`, …).
+    pub view_tag: String,
+    /// Texto seleccionado en el editor, si hay.
+    pub selection: Option<String>,
+    /// Workspace activo.
+    pub workspace: Option<String>,
+    /// Posición del cursor en el editor (columna, fila).
+    pub cursor_pos: Option<(u32, u32)>,
+    /// Si viene, el plot se renderiza a este tamaño exacto (px) en vez de
+    /// copiarse del device de Ark.
+    pub plot_size: Option<(u32, u32)>,
+    /// Metadato libre para consumidores específicos.
+    pub extra: Option<String>,
+}
+
+/// Resultado estructurado de un `Compute`. Un solo response cubre las tres
+/// vistas que antes pedían endpoints propios: `text` (writing/consola),
+/// `plot_base64` (plotting) y `df_name` (datastruct/data viewer).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputeResult {
+    /// Salida de texto de R (print/cat/summary).
+    pub text: String,
+    /// PNG en base64 si la expresión generó un gráfico.
+    pub plot_base64: Option<String>,
+    /// Nombre de un data frame/modelo producido, si se pudo determinar.
+    pub df_name: Option<String>,
+    /// Metadato libre: `ok`, `error: …`, `timeout`, etc.
+    pub info: String,
+}
+
+/// Plot generado a un tamaño exacto (endpoint `PlotSelected`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlotResult {
+    pub png_base64: String,
+    pub title: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionInfo {
     pub cwd: String,
@@ -181,6 +223,17 @@ pub enum Request {
     },
     Run {
         code: String,
+    },
+    /// Único endpoint de ejecución R con contexto y resultado estructurado.
+    Compute {
+        expr: String,
+        context: ComputeContext,
+    },
+    /// Plot de un objeto R a un tamaño exacto de panel.
+    PlotSelected {
+        obj_name: String,
+        width: u32,
+        height: u32,
     },
     Interrupt,
     RestartKernel,
@@ -223,6 +276,12 @@ pub enum Response {
     OpenWindow(u32),
     /// Abre una ventana nueva en el directorio indicado.
     OpenWindowAt(String),
+    /// Texto para el portapapeles del sistema (OSC 52).
+    Clipboard(String),
+    /// Respuesta a un `Compute` (llega por el outbox del cliente).
+    Computed(ComputeResult),
+    /// Respuesta a un `PlotSelected`.
+    PlotRendered(PlotResult),
 }
 
 pub fn write_msg<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<()> {
@@ -287,6 +346,22 @@ mod tests {
             },
             Request::Run {
                 code: "1+1".into(),
+            },
+            Request::Compute {
+                expr: "summary(mtcars)".into(),
+                context: ComputeContext {
+                    view_tag: "console".into(),
+                    selection: None,
+                    workspace: Some("main".into()),
+                    cursor_pos: Some((3, 7)),
+                    plot_size: Some((640, 480)),
+                    extra: None,
+                },
+            },
+            Request::PlotSelected {
+                obj_name: "mtcars".into(),
+                width: 640,
+                height: 480,
             },
             Request::Interrupt,
             Request::RestartKernel,
@@ -357,6 +432,16 @@ mod tests {
             Response::SessionInfo(info),
             Response::Error("boom".into()),
             Response::Bye,
+            Response::Computed(ComputeResult {
+                text: "mpg\n".into(),
+                plot_base64: Some("iVBOR".into()),
+                df_name: Some("mtcars".into()),
+                info: "ok".into(),
+            }),
+            Response::PlotRendered(PlotResult {
+                png_base64: "iVBOR".into(),
+                title: "mtcars".into(),
+            }),
         ];
         for msg in msgs {
             let mut buf = Vec::new();

@@ -326,10 +326,49 @@ pub fn run_kill(dir: Option<PathBuf>, force: bool) -> Result<()> {
                 println!("sesión terminada: {}", cwd.display());
                 return Ok(());
             }
-            Response::Error(e) => bail!("{e}"),
+            Response::Error(e) => {
+                // Un server de otra versión no entiende este protocolo. Con
+                // --force lo terminamos por su PID (SO_PEERCRED del socket).
+                if force {
+                    if let Some(pid) = peer_pid(&stream) {
+                        unsafe {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
+                        println!(
+                            "servidor incompatible (pid {pid}) terminado: {}",
+                            cwd.display()
+                        );
+                        return Ok(());
+                    }
+                }
+                bail!("{e}");
+            }
             _ => {}
         }
     }
+}
+
+/// PID del proceso del otro extremo de un socket Unix (Linux).
+#[cfg(target_os = "linux")]
+fn peer_pid(stream: &UnixStream) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.pid)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_pid(_stream: &UnixStream) -> Option<i32> {
+    None
 }
 
 pub fn run_launch(
@@ -456,4 +495,17 @@ fn json_str(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn peer_pid_is_the_process_at_the_other_end() {
+        let (a, _b) = UnixStream::pair().unwrap();
+        // Ambos extremos viven en este mismo proceso.
+        assert_eq!(peer_pid(&a), Some(std::process::id() as i32));
+    }
 }

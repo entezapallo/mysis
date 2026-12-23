@@ -201,6 +201,43 @@ pub fn patch_text(p: &FramePatch) -> String {
     rows.join("\n")
 }
 
+/// Lee mensajes hasta que `pred` acepte un Response que no sea Patch (o vencer
+/// el deadline). Los patches intermedios se descartan.
+pub fn read_until_response(
+    stream: &mut UnixStream,
+    timeout: Duration,
+    mut pred: impl FnMut(&Response) -> bool,
+) -> Option<Response> {
+    let deadline = Instant::now() + timeout;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    while Instant::now() < deadline {
+        match read_msg::<_, Response>(stream) {
+            Ok(Response::Patch(_)) => {}
+            Ok(Response::Bye) => return None,
+            Ok(msg) => {
+                if pred(&msg) {
+                    return Some(msg);
+                }
+            }
+            Err(e) => {
+                let timeout_err = e.chain().any(|c| {
+                    c.downcast_ref::<std::io::Error>()
+                        .map(|io| {
+                            matches!(io.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                        })
+                        .unwrap_or(false)
+                });
+                if !timeout_err {
+                    return None;
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Lee patches hasta encontrar `needle` (o vencer el deadline).
 pub fn read_until_patch_with(
     stream: &mut UnixStream,
